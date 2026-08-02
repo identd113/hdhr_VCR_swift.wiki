@@ -1,0 +1,1046 @@
+> Mirrored from [`docs/WebServer.md`](https://github.com/identd113/hdhr_VCR_swift/blob/main/docs/WebServer.md) in the main repo — that file is the source of truth; this page is regenerated from it, do not edit here directly.
+
+# WebServer.swift — Built-in LAN Web Server
+
+Serves an interactive guide page and JSON API over HTTP. The page is consumed by two clients: **external browsers** on the local network, and the **in-app WKWebView** windows (`FloatingGuideView` browse window and `AddShowView` step 2). Both connect to the same SSE stream and see the same HTML. Enabled via **Settings → Web Server → Enable Web Server**. Default port: **1980**.
+
+The web server is scoped to **scheduling and management** — playback is not supported. There are no streaming routes or media links.
+
+---
+
+## API surface
+
+```swift
+func start(port: Int, appState: AppState, onState: @escaping (String?) -> Void)
+func stop()
+func updateTXTRecord()    // @MainActor — refreshes mDNS TXT record if it actually changed since the last call; called from idleLoop
+func broadcastEvent(_:)   // pushes a JSON event to all open SSE clients
+func broadcastRecordingEvent(type:channel:device:state:)  // @MainActor — builds sumPh + the device's tdrop fragment and calls broadcastEvent, then rebuilds and re-caches the full page HTML (prebuildPageHTML) so a fresh page load right after a recording starts/stops shows the correct .g-prog-rec/.g-st-rec marker instead of the pre-event snapshot
+func broadcastGuideChangeEvent(type:extra:state:prebuiltGrid:)  // @MainActor — builds grid + sumph + all tdrop fragments once (buildGuideRefreshPayload) and calls broadcastEvent, so connected clients apply the pushed HTML instead of each independently re-fetching /api/guide-refresh; also re-caches the full page HTML (prebuildPageHTML) with the same grid, so the next fresh page load reflects this change too. `prebuiltGrid` lets a caller that already built the grid (see refreshPageAndBroadcastGuideChange) reuse it
+func broadcastDeviceBarEvent(type:deviceId:state:)  // @MainActor — builds #dev-bar's inner HTML (buildDevBarHTML) and calls broadcastEvent; used for deviceOnline/deviceOffline so the tuner-box row updates live instead of only on next page reload
+func prebuildPageHTML(state:prebuiltGrid:)   // @MainActor — pre-renders and caches desktop + mobile HTML; called after fetchAllGuides / refreshGuides, and now also from broadcastRecordingEvent/broadcastGuideChangeEvent on every recording start/stop and guide-changing action, not just on a guide reload
+func refreshPageAndBroadcastGuideChange(type:state:)  // @MainActor — thin wrapper around broadcastGuideChangeEvent (which now does its own grid build + cachedHTML rebuild); kept as a distinctly-named entry point for refreshGuides()'s hourly "guide_refreshed" call site
+```
+
+`onState` is called on `DispatchQueue.main`. `nil` = server is ready; non-nil = error string.
+
+`stop()` nils the internal `stateCallback` before cancelling the listener so the `.cancelled` state handler does not surface as an error when stopping intentionally.
+
+---
+
+## Routes
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/` or `/index.html` | Full guide HTML page |
+| GET | `/favicon.ico` | Serves the bundled `favicon.ico` resource (`image/x-icon`) — a separate asset from `/api/icon`'s PNG, referenced by the page's `<link rel="shortcut icon">` so browser tabs get an icon |
+| GET | `/api/ping` | `{"ok":true,"version":"260606-1155"}` — health check + build version; used as self-ping after bind and by the page staleness checker |
+| GET | `/api/events` | SSE stream — kept open; server pushes JSON events on state changes |
+| GET | `/api/guide-refresh` | JSON `{grid, sumph, tdrop}` — full rebuilt guide grid + summary panel + per-device tuner-dropdown fragments (same shape an SSE guide-change event carries). Used by the client's manual **↺** refresh button and as the SSE `onmessage` fallback for an unrecognized event shape |
+| GET | `/api/now.json` | JSON array of on-air entries (see schema below) |
+| GET | `/api/signal` | JSON object `{guideName: "good"|"fair"|"poor"|"noData"}` — snapshot of `ChannelSignalStore.shared.buckets` keyed by `guideName.lowercased()` |
+| POST | `/api/record` | Schedule a recording |
+| POST | `/api/signal-scan` | Trigger a signal strength scan. Optional body `{"force":true}` rescans all channels regardless of freshness. Returns `{"status":"started","force":bool}`. |
+| POST | `/api/delete` | Remove a managed show and stop any active recording |
+| POST | `/api/edit` | Update a managed show's config fields |
+| POST | `/api/toggle-favorite` | Toggle the favorite flag for a channel |
+| GET | `/api/now-airing/{devId}/{ch}` | JSON `{title, epTitle, poster, endTime}` for the currently-airing guide entry on the given device+channel; used by the tuner popover to enrich external stream rows asynchronously |
+| GET | `/api/guide-detail/{devId}/{ch}/{winStart}/{winSec}` | JSON `{entries: [{start, syn, poster, ep, date}]}` — heavy fields (Synopsis/poster/episode/air date) for every entry currently in that channel's guide window, keyed by `start` epoch. `winStart`/`winSec` are the client's own `_winStart`/`_winSec` (the window its DOM was actually rendered against), so the response matches what the client has rather than silently drifting with server "now" time; falls back to the server's current window if those segments are missing/malformed. Lazily fetched by the client's per-row `IntersectionObserver` once a row scrolls into view; these fields are omitted from the initial grid HTML (see "Lazy heavy-data loading" below) |
+| GET | `/api/signal-stats/{guideName}` | JSON `{bucket, last, avg, min, max, checked, n, total}` — full signal stats for one channel from `ChannelSignalStore.stats()`; `checked` is the last-sampled epoch (client renders relative). Empty `{}` when no samples. Used by the tuner popover to show inline recordability per active tuner |
+| GET | `/api/airings/{seriesId}` | JSON `{airings: [{start, end, ch, chName, ep, device, genre, chLogo, title}]}` — up to 4 upcoming episodes of the given SeriesID, via `state.upcomingGuideEpisodes(seriesID:)`. `genre` is `GuideEntry.firstGenre` (drives the row's genre-color accent bar via `gc()`); `chLogo` is the channel logo URL from `state.channelImageURLs`, `""` when not cached. `end`/`title` exist so `switchAiring()` can fully re-anchor the modal to a row (see below) without a second fetch. Powers the Record modal's "Other Upcoming Airings" preview. Unknown/absent series → `{"airings":[]}` |
+| GET | `/api/icon` | Serves the app icon as a 72×72 PNG (for the splash overlay) |
+| GET | `/api/watch-recording?show={id}` | Relays a currently-recording show's on-disk file as an open-ended HTTP stream (see below) |
+| anything else | | 404 plain text |
+
+---
+
+## POST /api/record
+
+Schedules a recording by calling `state.addShowFromGuide(entry:type:device:channel:airDays:transcode:bonusTime:titleOverride:)` — the same function the menu's quick-add uses (not the in-app wizard, which goes through `save()` → `addShow`) — so web-scheduled recordings get the same notifications, conflict detection, and config fields as menu quick-add ones.
+
+**Request body (JSON):**
+
+```json
+{
+  "deviceId":    "XXXXXXXX",
+  "guideNumber": "5.1",
+  "startTime":   1748822400,
+  "endTime":     1748826000,
+  "showType":    "single",
+  "airDays":     ["Monday","Wednesday","Friday"]
+}
+```
+
+| Field | Required | Values |
+|---|---|---|
+| `deviceId` | yes | HDHomeRun device ID |
+| `guideNumber` | yes | Channel number string (e.g. `"5.1"`) |
+| `startTime` | yes | Unix timestamp — locates the exact `GuideEntry` via `guideStore.entries(after: .distantPast)` |
+| `endTime` | no | Unused server-side |
+| `showType` | no | `"single"` (default) · `"dateTime"` · `"seriesChannel"` · `"seriesAll"` |
+| `airDays` | no | Day names (e.g. `["Monday","Friday"]`). For `dateTime`, absent/empty defaults to the day-of-week of `startTime`. For `single`, stored as informational metadata only (`show_air_date`) — it does not affect `show_next`/what actually records; the web Record modal sends the entry's own weekday here. |
+| `transcode` | no | Transcode profile: `"none"` (default) · `"heavy"` · `"mobile"` · `"internet720"`. When absent, the show inherits `config.Default_transcode`. |
+| `title` | no | Overrides the show title. Sent by the web Record modal only when the user edits the prefilled title — omitted otherwise so the server-side SeriesID episode-suffix stripping (`addShowFromGuide`) still applies to the raw guide title. |
+| `bonusTime` | no | `Bool`, default `false`. Passed through to `addShowFromGuide(...bonusTime:...)`; sent by the web Record modal's bonus-time checkbox. |
+
+`showType` maps to `ShowState`:
+
+| Value | ShowState | Behaviour |
+|---|---|---|
+| `"single"` | `.single` | Record this airing only |
+| `"dateTime"` | `.dateTime` | Record at this time/day every week |
+| `"seriesChannel"` | `.seriesChannel` | Record new episodes via SeriesID on this channel |
+| `"seriesAll"` | `.seriesAll` | Record new episodes via SeriesID on any channel |
+
+**`tunerFull`** is determined by `AppState.tunersFull(for: deviceId)`, which delegates to `activeTunerCount(for:)` — `max(hardware-polled deviceTunerOccupancy count, this instance's recordingShows + in-app VLC stream)`. Neither signal alone is sufficient: raw `deviceTunerOccupancy` misses the in-app VLC stream (it doesn't appear in `status.json`), while local `recordingShows` alone misses tuners locked by another machine running this app against the same physical device.
+
+**Success:** `{"ok": true, "title": "Show Title", "tunerFull": false, "recStarted": false, "tunerActive": 1, "tunerTotal": 2}`
+
+| Response field | Meaning |
+|---|---|
+| `tunerFull` | All tuners occupied at schedule time — show is queued |
+| `recStarted` | `true` when the show is currently on air and recording started immediately |
+| `tunerActive` | Current active-tuner count for this device after scheduling |
+| `tunerTotal` | Total tuner capacity of this device |
+
+The client uses `recStarted` to immediately switch the guide block's background class to `.g-prog-rec` vs. `.g-prog-sched`, and its status ring/badge class to `.g-st-rec` vs. `.g-st-sched` (⏺ vs. ⏱, see "Status ring + badge" below), without a page reload. `tunerActive`/`tunerTotal` are used to update the `tun-{devId}` badge text in place.
+
+**Failure:** `{"ok": false, "error": "reason"}` (HTTP 200) or `400 Bad Request` plain text for missing fields.
+
+---
+
+## POST /api/delete
+
+Removes a managed show from the schedule and stops any active recording. Flow: `state.discordWebDelete(show)` (edits the existing "Recording Started" Discord embed in-place if one was created) → `recordingManager.stop()` → clear `show_url` and `show_recording` → `state.deleteShow()` → save config.
+
+The stream URL is explicitly cleared on the live show record *before* `deleteShow` is called so the idle loop cannot race in and restart the recording in the gap.
+
+**Request body (JSON):**
+
+```json
+{
+  "showId":      "XXXXXXXX-XXXX",
+  "deviceId":    "XXXXXXXX",
+  "guideNumber": "5.1",
+  "startTime":   1748822400,
+  "title":       "Show Title"
+}
+```
+
+Requires `showId` OR (`deviceId` + `guideNumber`); missing both is a `400` (`"Missing required field: showId or (deviceId + guideNumber)"`).
+
+Match priority: **`showId`** first (sent by the edit modal, matches `state.shows` directly) — falls back, when `showId` is absent, to a recording show on exact device+channel, then to an active show matching **device+channel+title** (handles series shows on any channel; the deviceId check on this fallback is required — a multi-tuner setup can have two devices scheduled to record an identically-titled show on the same channel number, and a title-only match would delete/stop the wrong tuner's show).
+
+**Success:** `{"ok": true, "title": "Show Title"}`  
+**Failure:** `{"ok": false, "error": "Show not found"}`
+
+---
+
+## POST /api/toggle-favorite
+
+Toggles the favorite status of a channel by calling `AppState.toggleFavorite(device:channel:)`. Optimistically mutates `lineups[deviceId][idx].Favorite` in-place, fires an async HDHR API call (`HDHRManager.setFavorite()` → `POST http://{ip}/lineup.post?favorite=+/-GuideNumber`), and reverts on failure. Broadcasts a `favorite_toggled` SSE event (via `broadcastGuideChangeEvent` — carries the rebuilt grid/sumph/tdrop, see SSE section) so all open guide pages update in place.
+
+**Request body (JSON):**
+
+```json
+{
+  "deviceId":    "XXXXXXXX",
+  "guideNumber": "5.1"
+}
+```
+
+**Success:** `{"ok": true, "isFavorite": true}`  
+**Failure:** `{"ok": false, "error": "Device or channel not found"}` or `400 Bad Request` for missing fields.
+
+---
+
+## POST /api/edit
+
+Updates config fields on an existing managed show. All fields except `showId` are optional — only supplied fields are applied. Cannot be called on a show that is currently recording (the web UI hides the Edit button for recording shows; the server-side handler does not enforce this restriction).
+
+**Request body (JSON):**
+
+```json
+{
+  "showId":        "abc123",
+  "showType":      "seriesAll",
+  "paused":        false,
+  "title":         "Jeopardy!",
+  "channel":       "5.1",
+  "length":        30,
+  "bonusTime":     true,
+  "transcode":     "none",
+  "airDays":       ["Monday","Wednesday","Friday"],
+  "resetFailures": true
+}
+```
+
+| Field | Type | Effect |
+|---|---|---|
+| `showId` | String | **Required.** Identifies the show to update |
+| `showType` | String | `"single"` / `"dateTime"` / `"seriesChannel"` / `"seriesAll"` — updates series flags |
+| `paused` | Bool | Pause or unpause; unpausing calls `clearFailures()` |
+| `title` | String | Show title |
+| `channel` | String | Guide channel number |
+| `length` | Int | Recording length in minutes |
+| `bonusTime` | Bool | Bonus time flag |
+| `transcode` | String | Transcode profile |
+| `airDays` | [String] | Air day list (used for `dateTime` shows) |
+| `resetFailures` | Bool | Clears `show_fail_count`/`show_fail_reason` and sets `show_active = true` |
+
+**Recording directory is not web-settable:** this endpoint has no auth beyond LAN-subnet matching, so it deliberately does **not** accept a `saveDir` (or any output-path) field — allowing a LAN host to redirect where recordings land is a security risk. Any `saveDir` in the request body is ignored; `show_dir`/`show_temp_dir` can only be changed with local app access.
+
+Promoting a show to a `seriesId` type (`seriesChannel`/`seriesAll`) when it previously was not triggers `rescheduleAllSeries()` immediately so `show_next` is populated before the next idle loop tick.
+
+**Success:** `{"ok": true, "title": "Updated Title"}`  
+**Failure:** `400 Bad Request` — `"Missing required field: showId"`, show not found, a `channel` not in the device lineup, or a `length` over the 24 h (1440 min) cap.
+
+---
+
+## Edit modal (`#edit-modal`)
+
+`position: fixed` overlay (z-index 201). Opened from two paths:
+- **Per-tuner dropdown rows** — each `.sp-row` has an `onclick="openEditShow(this)"` handler; `data-*` attrs are embedded by `buildTunerShowsHTML`
+- **Guide grid** — Edit button in the summary panel calls `doEditFromGuide()`, which re-packages `data-show-*` attrs from the selected `.g-prog` block into the same shape `openEditShow()` expects
+
+**Contents (top to bottom)** — ordered to match the native Edit Show field order (`ShowFormSection.swift` fields first, then `EditShowView`'s own Channel/Length/SeriesID fields, which sit near the bottom of the native form too):
+- Title (editable input, `#em-title-in`)
+- **Type selector** — same compact button row + description line as the Record modal (`#em-type-opts`/`#em-type-desc`, built by the shared `renderTypeRow()` helper — see the Record modal's Type row entry above for the full mechanism). Selecting a button updates the module-level `_editType` var directly (read by `confirmEdit()`), not a `:checked` DOM query.
+- Transcode selector
+- **Bonus Time toggle** (`#em-bonus-row`) — hidden entirely when `config.Sports_padding_enabled` is `false` (parity with the Record modal), and always hidden while the show is recording
+- **Air Days row** — visible for **`single` and `dateTime`** types (parity with the Record modal); 7 Su–Sa toggle buttons, label reads "Day" for `single` / "Days" for `dateTime`. Hidden for series types. At least one day must remain selected.
+- Channel + Length fields (minutes) — web-only editable fields (native `EditShowView` shows these too, in the same relative position after the shared `ShowFormSection` block)
+- **Reset Failures link** — shown when `failcount > 0`; sets `resetFailures: true` in payload
+- **SeriesID row** — visible for series types; web-only display (native shows it even further down, after Stream URL)
+- **Tuner-not-detected banner** (`#em-dev-warn`, amber) — shown when the show's `hdhr_record` device isn't a key in the client-side `tuners` JS var (from `tunerJS`, built from `state.devices` — i.e. genuinely undiscovered, not just offline-but-known). Reads "Tuner HDHR-XXXX is no longer detected — delete this show, or leave it as is in case the tuner returns."
+- **Recording-in-progress banner** (`#em-rec-warn`, red) — shown while the show is actively recording; warns that Delete will stop the active recording
+- Cancel / Delete / Pause / Save buttons — **Pause is hidden** (not just disabled, so the row reflows via flexbox rather than leaving a dead gap) while the show is recording *or* while its tuner isn't detected — in both cases pausing has no meaningful effect (already mid-capture, or no future occurrence on a phantom tuner to pause)
+
+Save Directory is **not** editable from the web UI — directory path changes require local app access.
+
+On **Save**: `confirmEdit()` POSTs `/api/edit` and closes modal on success. A `show_updated` SSE event carrying the rebuilt grid/sumph/tdrop (via `broadcastGuideChangeEvent`) is pushed to all connected clients immediately after the server-side update, so every open tab applies the update in place without its own fetch.
+
+---
+
+## Recording playback relay — `/api/watch-recording?show={id}&start={byteOffset}`
+
+Lets `AppState.watchRecordingInApp(_:)` (`MenuContent`'s "Watch Now!" on an actively-recording show) play the in-progress recording without opening a second tuner. VLC's plain `file://` access module snapshots a file's length at open time and won't read past it even though curl keeps appending — so a direct `file://` URL onto a growing recording stalls/ends once playback catches up. This endpoint reframes the file as an open-ended HTTP response instead: no `Content-Length`, connection held open, bytes drip-fed as they land on disk — the same shape as the real HDHomeRun tuner stream, which VLC already handles.
+
+**Server infrastructure (`WebServer.swift`):**
+- `handleWatchRecording(showId:startOffset:conn:)` — looks up the show and reads `show_recording_path` on `@MainActor` (both in-memory, no I/O), then dispatches to `queue` for the `fileExists` check and everything in `streamGrowingFile` — keeps all disk I/O for this route off the main actor, since every scrub-bar commit and catch-up click reconnects through this same path
+- `streamGrowingFile(path:showId:startOffset:conn:)` — sends `200 OK` with `Content-Type: video/mp2t`, `Connection: keep-alive`, no `Content-Length`; if `startOffset > 0`, seeks the `FileHandle` there first (clamped to the file's current size, so a stale offset can't seek past EOF), then hands off to the pump loop
+- `pumpGrowingFile(...)` — checks `conn.state` first on every recursive call (`.cancelled`/`.failed` closes the file handle and stops recursing immediately) — otherwise a connection cancelled while the loop sits in its 0.5 s wait-for-more-data poll (the common state once caught up to the live edge) wouldn't be noticed until a `conn.send()` was actually attempted, which only happens once new bytes arrive. Then reads 200 TS-packet chunks (~37 KB) and `conn.send()`s them; on an empty read, polls every 0.5 s while `show.show_recording == true`, then drains and closes once the show stops recording; on a `conn.send` failure (client disconnected), closes the file handle and stops recursing
+- Intercepted in `accumulate()` before the normal `route()` path, same as `/api/events` — never falls through to the keep-alive/Content-Length response path
+- Logs to `~/Library/Logs/hdhrVCRplus.log`: stream open/close (including `startOffset`), each time it catches up to the live edge and resumes (with wait duration), and a running total every 5 MB sent — enough to tell from the log alone whether a session stalled waiting for data or was cut short
+- `start` is an app-level byte offset computed by `AppState.seekRecording(_:)`, not an RFC 7233 `Range` header — there's no `Accept-Ranges`/`206 Partial Content` handling, since only this app's own player ever requests this endpoint
+
+**AppState side:** `watchRecordingInApp(_:)` builds `http://127.0.0.1:{Web_server_port}/api/watch-recording?show={show_id}&start={offset}` — `offset` defaults to ~30s behind the live edge (not byte 0), so Watch Now! starts near "now" rather than at the beginning of the recording — and calls `ensureWebServerRunning()` (the same refcounted internal-use path `FloatingGuideView` uses, so this works even with the LAN web UI disabled in Settings) guarded by a `recordingRelayActive` flag; `VLCPlayerWindowManager.playerWindowDidClose()` calls `AppState.releaseRecordingRelayIfNeeded()` to balance it. The external-VLC path (`watchRecordingInVLC(_:)`, `Watch_in_VLC` setting) still uses a plain `file://` URL — there's no reliable close hook for an app launched via `NSWorkspace`, so it can't safely balance the relay's refcount, and is subject to the same-open-time-snapshot caveat this endpoint exists to avoid.
+
+**Scrubbing:** `AppState.seekRecording(showId:toSeconds:)` (called from `VLCPlayerView`'s recording scrub bar — see `VLCPlayerView.md`) estimates a byte offset as `(file size so far / seconds recorded so far) × targetSeconds`, rounded down to a 188-byte TS packet boundary, then reconnects via `VLCBridge.play(url:)` with `&start={offset}` appended. This is an approximate, non-frame-accurate seek (the raw file has no index) implemented as a full reconnect rather than a true in-place seek — simpler and more reliable than relying on libvlc's own time-seek machinery against a `Content-Length`-less resource, at the cost of a brief rebuffer on every scrub commit. `VLCBridge.recordingPlaybackSeconds` (seek-base seconds + wall-clock time since the last reconnect) drives the scrub bar's displayed position between commits, refreshed by `beginRecordingSeek(showId:recordingStart:seekBaseSeconds:)`; `VLCBridge.play(url:)` also refreshes the reconnect timestamp on *any* reconnect to a relay URL (including the toolbar's "catch up" button replaying the same URL) so the displayed position can't drift ahead of what's actually playing.
+
+---
+
+## Server-Sent Events — `/api/events`
+
+A persistent SSE endpoint. Browsers connect once on page load via `EventSource('/api/events')`; the connection stays open indefinitely.
+
+**Server infrastructure (`WebServer.swift`):**
+- `sseConns: [NWConnection]` — registry of all open SSE connections (protected by `NSLock`)
+- `broadcastEvent(_ event: [String: Any])` — serialises the dict to JSON and writes `data: {…}\n\n` to every registered connection; removes dead connections on send failure
+- `registerSSE(_ conn:)` — sends SSE response headers (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`), adds connection to registry, starts keepalive loop
+- `sseKeepalive(_ conn:)` — sends `": ping\n\n"` SSE comments every 25 s to keep the connection alive through proxies; recursively reschedules itself; stops when the connection is removed from the registry
+- SSE connections are intercepted in `accumulate()` before the normal `route()` path — they never call `send()` and are never cancelled after the response headers
+
+**Events pushed:**
+
+| Event `type` | Triggered by | Payload fields |
+|---|---|---|
+| `recording_started` | `AppState.startRecording` | `channel`, `device`, `sumPh` (HTML), `tdrop` (HTML string), `tdropDev` |
+| `recording_stopped` | `AppState.teardownRecordingState` | `channel`, `device`, `sumPh` (HTML), `tdrop` (HTML string), `tdropDev` |
+| `guide_refreshed` | `AppState.refreshGuides` (on success) | `grid` (HTML), `sumph` (HTML), `tdrop` (`{deviceId: HTML}`) |
+| `show_added` | `AppState.addShow` (self-broadcasts — covers `addShowFromGuide` via the web guide **and** the native Add Show wizard) | `channel`, `device`, `grid`, `sumph`, `tdrop` |
+| `show_deleted` | `AppState.deleteShow` | `channel`, `device`, `grid`, `sumph`, `tdrop` |
+| `show_updated` | `AppState.updateShow` (self-broadcasts — covers `WebServer.handleEdit` **and** the native Edit Show window), `skipRecording`/`pauseShow`/`resumeShow` | `channel`, `device`, `grid`, `sumph`, `tdrop` |
+| `favorite_toggled` | `WebServer.handleToggleFavorite` | `device`, `guideNumber`, `grid`, `sumph`, `tdrop` |
+| `deviceOffline` | `AppState.probeForNewDevices` (miss #3), via `broadcastDeviceBarEvent` | `deviceId`, `devbar` (HTML) |
+| `deviceOnline` | `AppState.probeForNewDevices` (seen after unavailable, or new device), via `broadcastDeviceBarEvent` | `deviceId`, `devbar` (HTML) |
+| `signal_update` | `AppState.startSignalScan` | `gname` (guideName.lowercased()), `bucket` (raw string: `"good"` / `"fair"` / `"poor"` / `"noData"`) |
+| `tuner_update` | `WebServer.pushFreshTunerCounts` (on SSE connect) | `counts`: `{deviceId: {a: active, t: total}, …}` — live occupancy from `recordingShows` |
+
+`recording_started` and `recording_stopped` carry pre-rendered `sumPh` and `tdrop` HTML fragments built by `broadcastRecordingEvent` → `buildSumPhHTML` + `buildTunerShowsHTML(state, device)` (one device only — `tdrop` here is a single HTML string, applied to `#tdrop-{tdropDev}`). The client applies `sumPh` to `#sum-ph` inline without a second HTTP request.
+
+`guide_refreshed`/`show_added`/`show_deleted`/`show_updated`/`favorite_toggled` carry the full `grid`/`sumph`/`tdrop` payload built by `broadcastGuideChangeEvent` → `buildGuideRefreshPayload` (same shape `GET /api/guide-refresh` returns — `tdrop` here is an *object* keyed by device ID, not a single string). This is computed **once per event**, server-side, and pushed to every connected client, instead of each client independently calling `/api/guide-refresh` and rebuilding the grid itself — see "Guide-change fragment push" below.
+
+`deviceOnline`/`deviceOffline` carry a `devbar` HTML fragment built by `broadcastDeviceBarEvent` → `buildDevBarHTML` — the inner content of `#dev-bar` (one tuner box per discovered device + any offline/absent device), factored out of `buildHTML` so it can be pushed standalone. Previously these two events carried no HTML payload at all; the client had no branch for them and fell through to the fetch-based `refreshGuide()` fallback (case 6 below), whose payload never includes `#dev-bar`'s HTML — so a device going online/offline mid-session silently never updated its tuner-box row (online/offline dimming) until the next full page reload.
+
+**Client handling (six cases, checked in order):**
+
+1. `tuner_update` — updates `tuners[dev].a` in-place and refreshes all `#tun-{dev}` badge elements. Fired on every new SSE connection so the badge is accurate immediately, not just after a recording event.
+2. `signal_update` — updates SVG signal bars in-place on matching `.g-row[data-gname]` rows. No `refreshGuide()`.
+3. Events with `grid` — applies the pushed `{grid, sumph, tdrop}` payload via `applyGuidePayload(d)` (swaps `.gi`, `#sum-ph`, every `#tdrop-body-{dev}`, re-syncs `_winStart`/`_winSec`, restores scroll + selection). **Must be checked before case 4** — this payload's `tdrop` is a `{device: html}` object, which would otherwise satisfy case 4's `d.tdrop` truthiness check and get assigned directly into `innerHTML`, rendering the literal string `[object Object]`.
+4. Events with `sumPh`/`tdrop` (recording events only, now that case 3 intercepts the guide-change events) — applies `#sum-ph` and the affected tuner's `#tdrop-{tdropDev}` directly, and toggles `.g-prog-rec`/`.g-prog-now` classes plus the `.g-st-rec` status-ring/badge class on the currently-airing guide entry for the affected channel+device. No `refreshGuide()`.
+5. Events with `devbar` (`deviceOnline`/`deviceOffline`) — swaps `#dev-bar`'s `innerHTML` in place. No `refreshGuide()`. `buildDevBarHTML` always renders every `.tdrop` closed (it has no notion of client UI state), so the handler first records which single `.tdrop` (if any — `toggleTunerDrop` only ever leaves one open at a time) currently has `style.display==='block'`, then re-applies that after the swap, so a device coming online/offline elsewhere doesn't silently close a dropdown the user has open.
+6. All other events (or a `grid`-carrying event missed for some reason) — `refreshGuide()` (fetch-based fallback, same `applyGuidePayload` under the hood).
+
+`guide_refreshed` now falls into case 3 instead of the old fetch-based fallback — the grid the idle loop already rebuilt via `prebuildPageHTML` at guide-refresh time is reused by pushing the identical fragments computed by `broadcastGuideChangeEvent`, so no additional rebuild happens per connected tab. It's broadcast roughly **once per clock-hour boundary** (the `lastRefreshHour` gate in `AppState.idleLoop` → `refreshGuides()`), so an idle guide window does a background refresh about hourly even with no user activity.
+
+### Guide-change fragment push (avoiding a rebuild per open tab)
+
+Before `broadcastGuideChangeEvent` existed, every one of the events in case 3 above (`guide_refreshed`, `show_added`, `show_deleted`, `show_updated`, `favorite_toggled`) was broadcast bare (`{"type": ...}` only), so every connected tab fell into the fetch-based fallback (case 6) and independently called `/api/guide-refresh` — a full, uncached rebuild of the grid across every device/channel/entry. For N open tabs that meant N redundant rebuilds per state change. `broadcastGuideChangeEvent` computes the rebuild exactly once, server-side, and embeds the result in the SSE push — cost is now one rebuild per state change regardless of how many tabs are watching. `WebServer.handleDelete` relies on `AppState.deleteShow`'s own broadcast rather than also broadcasting itself, to avoid double-rebuilding on delete; `WebServer.handleEdit` relies on `AppState.updateShow`'s own broadcast the same way (both `addShow` and `updateShow` now self-broadcast `show_added`/`show_updated`, so every caller — the web handlers, the native Add/Edit Show windows — pushes to the web UI unconditionally instead of depending on each caller remembering to).
+
+`EventSource` auto-reconnects after 3 s on drop. `stop()` cancels all SSE connections and clears the registry.
+
+---
+
+## HTML page — visual layout
+
+Self-contained HTML with all CSS inlined. Updates arrive via SSE push events (see below) and targeted DOM swaps after user actions. The page hard-reloads automatically if the server version changes (redeploy detected via 60-second `/api/ping` poll) or if the baked-in 2-hour expiry elapses. Tuner occupancy is sourced from the `AppState.deviceTunerOccupancy` cache, which the idle loop refreshes every 10 seconds via `fetchDeviceStatus()`.
+
+**`body{height:100vh;height:100dvh}`** — the `100dvh` line (after the `100vh` fallback, so older engines that don't understand `dvh` keep the `vh` behavior) tracks the browser's actual *visible* viewport rather than the taller one that includes mobile Safari's address-bar chrome. Without it, a landscape phone sizes the page to a height greater than what's on screen, and `body`'s `overflow:hidden` (needed so the grid's own internal scroll region — `.gw{overflow:auto}` — is the only scrollable area) leaves the bottom of the guide unreachable, since there's no page-level scroll to get to it. Desktop/portrait is unaffected — `100vh` and `100dvh` agree there.
+
+**HTML cache:** `prebuildPageHTML(state:)` pre-renders the page HTML and stores it in `cachedHTML` — one shared copy for all UAs, since desktop and mobile now render the same guide window (see below). It also gzips that HTML once at the same time and stores the result in `cachedHTMLGzip`; `GET /` returns `.okPrecompressed(...)`, which picks whichever of the two `send()` already has on hand based on the request's `Accept-Encoding` instead of re-running DEFLATE on every request (the page is ~1.5 MB raw — compressing it costs ~30–60 ms, dwarfing everything else in a LAN page load, so paying that cost once per rebuild instead of once per `GET /` was a meaningful win). Both caches are `nil` only before the first guide load, in which case the page falls back to a live synchronous build (via the generic `.ok(...)` case, gzipped on the fly by `send()` same as any other response). This eliminates the 2–4 second `@MainActor` blocking time on first load for remote clients.
+
+`prebuildPageHTML` is called after every guide load (`fetchAllGuides`, `refreshGuides`), and also from `broadcastRecordingEvent` (every recording start/stop) and `broadcastGuideChangeEvent` (every add/delete/pause/resume/edit/favorite-toggle, plus the hourly guide refresh) — so `cachedHTML` stays current with every state change that affects the grid, not just the hourly guide reload. Without this, a fresh page load (a new tab, a hard refresh, or reopening the native Guide window's `WKWebView`, which does a fresh `GET /` each time it's created) could show a show as not-yet-recording for up to an hour after it actually started — connected tabs don't hit this because they get a live SSE class-toggle/grid-swap patch instead of re-fetching the page.
+
+**Splash overlay:** a fixed `#splash` div (z-index 9999) covers the page on load, showing the app icon (from `/api/icon`), name, and build version. A 300 ms CSS animation delay means the splash is never visible on fast local loads (the page's `requestAnimationFrame` fires and removes it before the animation starts). On slow remote loads it fades in after 300 ms and is removed once the first `rAF` fires. `/api/icon` serves the `AppIcon.icns` scaled to 72×72 as PNG via `NSImage` + `NSBitmapImageRep`.
+
+`refreshGuide()` is only called client-side for the manual **↺** refresh button and as the SSE `onmessage` handler's fallback for an event shape it doesn't otherwise recognize (see the SSE events list above). User actions (record, delete, edit, pause, favorite-toggle) do **not** call it — each of those already gets its change pushed via the SSE-broadcast `show_updated`/`show_deleted`/`favorite_toggled` guide-change event (the server calls `broadcastGuideChangeEvent` once per action, delivered to every connected tab including the one that triggered it), which `applyGuidePayload` applies the same way `refreshGuide()` would. Calling both used to mean every one of these actions rebuilt the grid server-side twice — once for the broadcast, once for the initiating tab's own redundant fetch — for no benefit, since the broadcast already covers it.
+
+- **`refreshGuide(selOverride?)`** — saves `.gw` scroll position and the currently-selected `.g-prog` element (`data-start` + `data-num` + `data-device`); fetches `/api/guide-refresh` (same JSON shape an SSE guide-change event carries) → `applyGuidePayload()` swaps `.gi` (guide grid), `#sum-ph` (summary placeholder), and each `.tdrop` body (`#tdrop-{devId}`); re-reads `data-winstart`/`data-winsec` from the new `.g-hdr` into `_winStart`/`_winSec` (keeps the live now-line aligned to the refreshed grid); restores scroll position; re-selects the previously-highlighted entry via `showInfo()`. `selOverride`, if passed (a JS object), is merged into the re-selected block's `dataset` before `showInfo()` runs — no current caller passes one (the last one, `confirmRecord()`'s post-Record injection of `{recording:'1', managed:'1'}`, was removed along with that call once the SSE broadcast was confirmed to already carry the correct values), but the parameter stays since `applyGuidePayload()` (shared with the SSE handler) still accepts it.
+
+**Theme variables:** CSS custom properties defined on `:root` (dark default) and overridden on `html.lm` (light). Dark: body `--bg:#141414` · surfaces `--s1–s4` `#1a–#22` · borders `--b0–b5` `#25–#48` · text `--t0–t6` `#f0–#66`. Light: body `--bg:#e4e6ea` · surfaces `#ec–#ff` · borders `#78–#c4` (visible against light backgrounds) · text `--t0–t6` `#11–#7d` (all pass WCAG AA contrast on light surfaces). Theme is toggled by adding/removing the `lm` class on `<html>`; preference is stored in `localStorage('theme')` with `'auto'` following `prefers-color-scheme`.
+
+Page structure (top to bottom):
+
+1. **Top toolbar** (`#toolbar`) — a single horizontal, wrapping row holding (left→right): `h1` title, the per-tuner box list (`#dev-bar`, one `tunerBox` per discovered + offline device), the genre filter (`#genre-bar`, shown when applicable), and — pushed to the far right via `margin-left:auto` — the theme switcher (`#theme-sw`, dark/auto/light). Guide navigation (⊙ Now / ↺ Refresh) lives in the guide corner cell, not the toolbar. There is no global schedule popover — each tuner box has its own ▾ dropdown.
+2. **Tuner popover** (`#t-pop`) — fixed overlay; shown by clicking a tuner badge
+3. **Summary panel** (`#sum`) — always visible; selected show details + actions
+4. **Record type modal** (`#rec-modal`) — fixed overlay; appears on Record click
+5. **Edit modal** (`#edit-modal`) — fixed overlay (z-index 201); appears on Edit click or schedule-popover row click
+6. **Per-tuner dropdowns** (`.tdrop`, one `#tdrop-{devId}` per tuner) — absolute-positioned panels under each tuner box, toggled by the box's ▾ (`toggleTunerDrop`). Each lists that tuner's own Recording / Up Next / Scheduled / Paused (`.sp-*` classes) from `buildTunerShowsHTML(state:, deviceId:)`.
+7. **Guide grid** — scrollable cable-guide grid (width/time-window depends on UA; see below)
+
+**Per-tuner ▾ dropdown** (`.tdrop-btn` → `toggleTunerDrop(devId)`): each tuner box has a ▾ button that toggles its `#tdrop-{devId}` panel (absolute, below the box). Opening one closes any other; a document-level click handler closes open dropdowns when the click is outside any `.tuner-box`.
+
+**Auto-select on load**: deferred into a `requestAnimationFrame` callback so the guide grid paints first (LCP element). On the first animation frame, an IIFE finds the first visible `.g-row` and selects the currently-airing `.g-prog`, populating the summary panel. `scrollToNow()` runs in the same callback. Deferring both prevents the externally-fetched CDN poster image from becoming the LCP element.
+
+---
+
+### Tuner boxes (`#dev-bar` in the toolbar)
+
+`#dev-bar` is a wrapping flex row with one `tunerBox` per discovered device **plus** one per
+offline/absent device (any `show.hdhr_record` not in `state.devices`). Rendered for every
+configuration including a single device. Each box (`.tuner-box`) has a `.tuner-row`:
+**HDHR-XXXXXXXX** name + **↗** device web-UI link + live count badge (`.t-info` → `showTunerInfo`)
++ **▾** (`.tdrop-btn` → `toggleTunerDrop`), followed by a hidden `#tdrop-{devId}` panel.
+
+**Active vs inactive.** A tuner is *active* when it's in `state.usableDeviceIDs` (discovered AND
+reachable). Active: name is a `.d-btn` `setDev` filter, badge shows live `n/m`. Inactive
+(unreachable or absent): the box gets `.tuner-off`, the name is a non-clickable
+`.d-btn-off` label, and the badge reads **offline** (`.t-info-off`). The ▾ dropdown works either
+way and lists that tuner's assigned shows.
+
+**Dimming must target `.tuner-row`, not `.tuner-box`.** `.tuner-off` sets `opacity` on `.tuner-row`
+(the name+▾ row) only, *not* on the outer `.tuner-box` that also contains `.tdrop`. `opacity < 1`
+creates a new CSS stacking context for whatever element it's on — if it were on `.tuner-box`, that
+context would trap `.tdrop`'s `z-index: 150` inside it, so `.tdrop`'s stacking would only be
+compared against its sibling `.tuner-row`, not against later page siblings like `#sum`. The result:
+an offline tuner's dropdown would paint *underneath* the summary panel instead of over it, while an
+active tuner's identical-looking dropdown (no opacity ancestor) rendered fine — a bug that only
+reproduces on an offline/undetected tuner specifically. Keep the opacity scoped to `.tuner-row`.
+
+Clicking an active name calls `setDev(devId)`, filtering guide rows to that device via `data-dev`.
+
+**Default tuner (no combined view).** With more than one tuner there is no "All" view — the grid
+opens on a single tuner. `buildHTML` computes `defaultDev` = the first device with both a
+non-empty lineup and loaded guide data (fallback: first with a lineup, else `""`), and the
+bootstrap call is `setDev('<defaultDev>')`. Single-device keeps `setDev('')`. Users switch
+tuners via the active device names.
+
+**Tuner badges** (`.t-info` / `.t-info-full`): show `active/total` slots. Red styling when full. Clicking opens the tuner popover.
+
+**Live updates:** the whole `#dev-bar` fragment (built by `buildDevBarHTML(state:)`, the same content `buildHTML` embeds on initial page load) is re-pushed via the `devbar` SSE payload on `deviceOnline`/`deviceOffline` — see SSE section — so a device recovering, going offline, or being newly discovered updates this row live in every open tab.
+
+Both `buildDevBarHTML` and `buildHTML` (which separately needs per-device active/total counts to build the client-side `tuners` JS var) get their tuner-occupancy numbers from one shared `Self.computeDevTuners(state:logDiagnostics:)`, not two independent computations — they briefly diverged when `buildDevBarHTML` was first factored out (only `buildHTML`'s copy carried a diagnostic `glog()` line), which is exactly the kind of drift risk a single shared function closes for good. `computeDevTuners`'s active count is `state.activeTunerCount(for:)` (= `max(hardware occupancy, recordingShows + in-app VLC stream)`), the *same* source the SSE `tuner_update`/`broadcastRecordingEvent` pushes use — so a `deviceOnline`/`deviceOffline` dev-bar swap can't clobber a VLC-or-just-started-recording count back down to the hardware-only number. (The per-active-tuner *rows* still enumerate `DeviceTunerInfo` entries with `VctNumber != nil`; that's row display, independent of the badge count.)
+
+---
+
+### Tuner popover (`#t-pop`)
+
+Fixed overlay (z-index 200). Positioned below the clicked tuner badge. Shows:
+- **Header** — `active/total tuners` (+ `— FULL` when all occupied)
+- **Per-active-tuner rows** — see below
+- **`status.json ↗`** link — opens `http://{LocalIP}/status.json` in a new tab
+
+**Per-tuner row content:**
+
+| Tuner state | Display |
+|---|---|
+| Idle (no channel locked) | Tuner label + "Idle" in dim text |
+| Our recording | Tuner label · channel · show title (clickable) · red ● dot · "Ends H:MM AM/PM" |
+| External live stream | Tuner label · channel · guide title (clickable) · episode name · "Ends H:MM" · client IP |
+
+**Recording match** (`recsByDevJS` builder): prefers `show_tuner_resource` (case-insensitive); falls back to `show_channel == VctNumber` when the resource header hasn't been captured yet (first ~1.5 s of a new recording).
+
+**Clickable titles — jump to guide:** all non-idle tuner rows have a clickable title (underline dotted, pointer cursor) that calls `goToShow(ch)` — closes the popup, finds the currently-airing `.g-prog` for that channel, scrolls it into view, and calls `showInfo()`. Our own recording rows get this treatment via a synchronous post-render loop. External stream rows (`"Live stream ch X"` title) additionally fire `fetch('/api/now-airing/{devId}/{ch}')` to patch the DOM with the real guide title, episode name, poster thumbnail, and end time.
+
+**Red recording dot** appears on external streams when `recsByDev` contains a matching `rec=1` entry for the same channel on any device.
+
+**Inline signal quality:** every non-idle tuner row with a `chname` fires `fetch('/api/signal-stats/{chname}')` and appends a small line — colored dot + bucket label (`Poor`/`Fair`/`Good`) + `{avg}% avg · {last}% last · checked {relTime}`. Colors match the guide-row SVG bars and `bColors` SSE palette. Skipped when the channel has no samples (server returns `{}`). `relTime()` renders the `checked` epoch as `just now` / `Xm ago` / `Xh ago` / `Xd ago` so stale readings are obvious.
+
+**Generation token (`tPopGen`):** bumped on every `showTunerInfo` open and `closeTunerPop`. Each enrichment fetch (signal-stats and now-airing) captures `gen` at start and bails if `gen !== tPopGen` when its response arrives — prevents stale fetches from a closed/rebuilt popover appending duplicate or outdated DOM.
+
+Active tuner detection: `DeviceTunerInfo` entries where `VctNumber != nil`. Idle slots (returned by the device with only `"Resource"` present) are not counted. Occupancy data comes from `AppState.deviceTunerOccupancy`, kept warm by the idle loop and optimistically updated on recording stop (see Tuner occupancy section).
+
+**`GET /api/now-airing/{devId}/{ch}`** — returns `{title, epTitle, poster, endTime}` for the currently-airing guide entry on that device/channel. `endTime` is a Unix timestamp string.
+
+---
+
+### Summary panel (`#sum`)
+
+Always rendered above the guide grid. Two states:
+
+**Placeholder** (`#sum-ph`): "Select a show from the guide" — on load and after close.
+
+**Selected** (`#sum-c`): appears when the user clicks a program block. Layout (left to right):
+- **Poster image** — hidden if no `ImageURL`. Default: 72 px wide, `object-fit: contain`. Tablet (≤ 960 px): 56 px. Desktop (≥ 961 px): 260 px, `align-self: center`. **Progressive loading:** `showInfo()` sets the `<img src>` to the CDN poster URL directly. If the poster fails to load, an `onerror` handler (set in JS each time `showInfo()` runs, not inline) falls back to the channel logo URL; if that also fails, the image is hidden. A `data-pgen` generation counter prevents a slow CDN fetch for an earlier selection from overwriting a later selection's image.
+
+**Short-viewport compaction (`@media(max-height:480px)`)** — a *height*, not width, breakpoint, so it catches landscape phones the width-based tiers above don't (a landscape phone is often wide enough to land in the "tablet" or even "desktop" poster-width tier while still being very short). `#sum` is pinned above the scrollable grid by design (a plain flex item before `.gw-outer`'s `flex:1` region, never inside `.gw`'s own scroll) — on a short screen its *own* height is what starves the grid of room, so below 480px viewport height the poster, genre badge, air-date, and synopsis are all hidden and padding/margin are trimmed, leaving just title/episode + the action buttons.
+- **Info column** (flex: 1):
+  - Title (bold, 0.92 rem, ellipsis)
+  - Genre badge (uppercase pill) — hidden if absent or `"Series"`
+  - Episode info — hidden if absent
+  - Original airdate — hidden if absent
+  - Synopsis (1-line `-webkit-line-clamp`) — hidden if absent
+  - **Actions row** (`#sum-actions`) — directly below synopsis (see below)
+  - Channel logo · `"Ch N · Name · HH:MM – HH:MM"`
+- **Close button** (✕) — top-right
+
+**Actions row** — three mutually-exclusive states:
+
+| Condition | Elements shown |
+|---|---|
+| `data-recording="1"` | Red italic "● Recording now" note + dark-red "Stop & Delete" button |
+| `data-managed="1"` | Italic "Already scheduled" note + **Edit** button + grey "Remove" button |
+| Neither | Red "Record" button (amber "⚠ Record (tuner full)" when device is full and show is live) |
+
+The **Edit** button (`#sum-edit`) is only shown for managed shows that are **not** currently recording — it is intentionally hidden when `data-recording="1"` to prevent changing show config mid-recording. Clicking Edit calls `doEditFromGuide()`, which reads show config from `data-show-*` attrs on the selected `.g-prog` block and opens the edit modal.
+
+**Watch buttons** (`#sum-watch-app`, `#sum-watch-vlc`) — shown **below** the record/managed/stop block when the selected show is currently on air (`_wLive`) **and** the page is loaded inside a `WKWebView` (`_wInApp` flag, set by checking `window.webkit?.messageHandlers?.watch` on page load). These buttons post to `window.webkit.messageHandlers.watch` and are never visible in a regular browser (the flag stays false). `doWatchInApp()` posts `{type:'app', ...}`; `doWatchInVLC()` posts `{type:'vlc', ...}`.
+
+**Actions are applied in-place** — no page reload on record or delete. On record success, the selected block gains `.g-prog-sched` (background) + `.g-st-sched` (status ring/badge) and the action row swaps to Scheduled+Remove. On delete success, the block loses its status classes/color and the Record button reappears.
+
+**Status ring + badge** — a program block's disposition (scheduled / recording / will-skip / conflict) is shown as a colored outer ring (`box-shadow`, so genre background stays untouched) plus a small badge glyph in the top-right corner, drawn from Unicode VCR transport-control characters rather than color alone: `.g-st-sched` blue `#3b93ff` ⏱, `.g-st-rec` red `#ff5a5a` ⏺ (ring + badge both pulse), `.g-st-skip` slate `#8a92a3` ⏭, `.g-st-conflict` orange `#ff9500` ⚠. Deliberately not gold/red/green — those stoplight hues imply stop–caution–go, which doesn't match this state set (green for "will skip" reads as "go ahead," backwards). There is no on-page legend; the glyph is meant to be self-explanatory, with the block's `title` tooltip (`stateLabel`, see below) as the fallback for anyone unsure. Precedence (mutually exclusive, one class per block): recording > will-skip > conflict > scheduled.
+
+**Skip-already-recorded marker (`.g-st-skip`)** — when **Series subfolders** *and* **Skip already-recorded episodes** are both on (config `Series_subfolder_enabled` + `Skip_recorded_episodes`), a managed program block whose season/episode (`SxxExx`) is already on disk gets the slate `.g-st-skip` ring/badge **instead of** the blue `.g-st-sched` "will record" one — unless the owning show has `show_ignore_duplicate_once` set (the "Record even if already on disk" toggle in the Add/Edit dialog, see `ShowFormSection.md`), in which case it keeps `.g-st-sched` since the recording will actually happen. The block keeps its `.g-prog-sched` background class either way; only the status ring/badge class changes. Because the ring/badge is decorative (no separate `pointer-events:none` element needed — it's a `::after` on `.g-prog` itself), the state is also spelled out in the block's native `title` tooltip: the program `title · episode (time range)` gets a state suffix — `— Recording now` / `— Scheduled to record` / `— Already recorded · will skip` / `— Conflict: all tuners busy at this time` (or, when `AppState.conflictBeatenByFavorite` includes the owning show, `— Conflict: a favorited channel has priority for this tuner`) — computed by `stateLabel`, same precedence as the ring/badge classes. The recorded `SxxExx` tags per managed series are gathered once per grid build via `AppState.recordedEpisodeTags(forTitle:baseDir:)` (one directory scan per managed series, off the per-block path), then each block compares its `EpisodeNumber` against them. Like the other three states, it is re-emitted on every full grid rebuild (refresh + guide-change SSE), so it survives refreshes; the in-place recording-event patch (which doesn't rebuild the grid) only toggles `.g-st-rec` — it does not recompute skip/conflict/scheduled.
+
+**Conflict marker (`.g-st-conflict`)** — a scheduled-but-not-recording, not-skipped block whose owning show's ID is in `AppState.conflictingShowIDs` (rebuilt in `rebuildMenuEntries()`, shared with the native menu's ⚠️ marker). This is a per-device greedy tuner-slot simulation, not a live per-block scan: shows are walked in `(show_next, favorite-first tiebreak)` order and assigned the first free tuner slot; only the show(s) that don't get a slot are flagged — not every member of an over-capacity cluster. A loss to a favorited competitor specifically is tracked separately in `conflictBeatenByFavorite` and changes the tooltip wording (see above).
+
+---
+
+### Record type modal (`#rec-modal`)
+
+Styled to match `#edit-modal`: same 480 px width (widened from 400px so the Type button row fits on one line without wrapping — see the Type row entry below), `max-height: calc(100vh - 40px)`, scrollable, themed via `var(--s2)` / `var(--b2)` CSS variables. `position: fixed` overlay (z-index 100). Appears when Record is clicked.
+
+Mirrors the native Add Show wizard's Details step (`ShowFormSection`) minus the Folder field (the server keeps the config default directory) — kept in sync deliberately.
+
+**Contents (top to bottom)** — ordered to match the native Add/Edit Show field order (`ShowFormSection.swift`): fields common to every recording Type come first, then the fields unique to whichever Type is selected, pushed to the bottom:
+- **"Record Show"** header with border-bottom separator
+- **Title row** — `em-lbl` "Title" label + editable `<input id="rm-title-in">` prefilled with the guide title + channel/time below (read-only), and a **signal bars** holder (`#rm-sig`) under that. `renderRmSignal()` (called from `doRecord()` and `switchAiring()`) fetches `/api/signal-stats/{_chname}` and renders a 3-bar SVG (same `poor #e53935 / fair #fbc02d / good #43a047` palette as the guide-row bars) when `_sigEnabled` and the channel has data; blank on disabled/no-data/error. Guarded against a `switchAiring` race (ignores a response whose `_chname` no longer matches).
+- **Type row** — `em-lbl` "Type" label + a joined segmented-bar control (`.rm-type-row`: single 1px border, rounded corners, `overflow:hidden`; `.rm-type-btn` segments have no own border/radius, just a `border-right` divider between them, none on the last), one segment per `recOpts` entry, labeled with native's exact `ShowState.rawValue` strings — Single · DateTime · SeriesID(Channel) · SeriesID(All) — matching native's `.pickerStyle(.segmented)` Type picker instead of separate pill buttons with gaps between them. A single description line (`#rm-type-desc`) below the row shows the selected option's longer explanation (e.g. "Record new episodes on this channel"), updating on click. Built and wired up by the shared `renderTypeRow(containerId, descId, selected, onSelect)` helper (also used by the Edit modal) — plain buttons with a `.sel` class for the active one, not radio inputs; the selected value is tracked in the `_rmType` page-level var (read by `confirmRecord()` and the Day-button click handler) rather than a `:checked` DOM query.
+- **Transcode row** — `em-lbl` "Transcode" label + `<select id="rm-transcode">` with the same 4 options as the edit modal. Defaults to `config.Default_transcode` (allowlist-sanitized server-side) each time the modal opens, not a hardcoded `"none"`.
+- **Bonus Time row** (`#rm-bonus-row`, `em-row` style) — hidden entirely when `config.Sports_padding_enabled` is `false`; `em-lbl` "Bonus Time" label + `.mac-check` checkbox (native's default Toggle style outside a List/Form is a checkbox, not a switch) with adjacent text `+{Sports_padding_minutes} min past guide end`. Auto-checked for Sports-genre entries only when bonus is enabled.
+- **Days row** (`#rm-days-row`, `em-row` style) — visible for `single` (label "Day") and `dateTime` (label "Days"); hidden for series types. Pre-checked to the guide entry's day of week. For `single`, clicking a day moves the selection to it (clicking the already-selected day clears it — matches the native wizard's single-day Toggle semantics exactly, including allowing zero selected). For `dateTime`, days multi-toggle with at least one required (last-day deselect is blocked). Switching Type back to `single` collapses the selection back to the guide entry's weekday.
+- **SeriesID row** (`#rm-sid`, `em-row` style) — visible when a series type is selected; value in `em-sid` monospace style. Web-only (no native equivalent in Add Show), placed after the fields common to every Type.
+- **Other Upcoming Airings row** (`#rm-airings`, `em-row` style) — visible when a series type is selected *and* `GET /api/airings/{seriesId}` returns at least one airing after excluding the one just selected. Each `.rm-air-row` (mirrors the tuner dropdown's `.sp-row` list styling) has: a genre-color accent bar (`gc(a.genre)`, same mapping as the guide grid), the channel logo (`.rm-air-logo`, 18px, hidden via `onerror` if it fails to load), and a two/three-line info column — bold day+time, secondary `Ch N · Name`, and episode info when the guide has it. Rows are separated by a bottom border (`.rm-air-row`), not full card backgrounds — same list language as `.sp-row`; hover tints the row and the cursor becomes a pointer as a click affordance. Fetched once per series per modal-open and cached client-side (`_airCache`); a generation counter (`_airGen`) discards a response that arrives after the modal was reopened for a different program. Web-only (native `AddShowView` shows the equivalent panel below the whole form, not inline).
+- **Double-click a row to switch the modal to that airing** (`switchAiring(idx)`) — re-anchors `_d`/`_n`/`_s`/`_e`/`_genre`/`_title` to the clicked airing (looked up from `_airCurrent`, the last-rendered filtered array), updates the title input and the `Ch N · Name · time` line, re-checks the tuner-full warning for the (possibly different) device, and re-renders the airings list from the same `_airCache` entry — which now excludes the newly-selected airing and re-includes whichever one was previously selected. Selected Type/Transcode/Bonus are left untouched. Native parity: `AddShowView.switchToAiring(channel:entry:)`.
+- **Tuner-full warning** (`#rm-tuner`) — amber banner shown when device is full and show is currently airing
+- **Weak-signal warning** (`#rm-sig-warn`) — amber banner (same style as `#rm-tuner`) shown by `renderRmSignal()` when the channel's signal bucket is `poor`; hidden otherwise
+- **Footer** with border-top separator — Cancel / Schedule buttons
+
+**Config staleness:** `_defaultTranscode`, `_bonusEnabled`, and the bonus row's minutes label are baked into the served HTML at page-generation time (same as `_bonusMins`) — a config change in Settings takes effect on the next guide load (page refresh or the hourly `guide_refreshed` reload), not immediately.
+
+On **Schedule**: `confirmRecord()` collects selected air days from `#rm-days .day-btn.sel`, the transcode value from `#rm-transcode`, and the trimmed title from `#rm-title-in` (included in the POST only if it differs from the original guide title — see `title` field above), then POSTs to `/api/record`. The transcode value is applied to the new show (overriding the config default). On success:
+- Guide block gains `.g-prog-rec` + `.g-st-rec` (red ring, pulsing ⏺ badge) if `recStarted` is true (show currently airing); otherwise `.g-prog-sched` + `.g-st-sched` (blue ring, ⏱ badge).
+- Summary note shows "● Recording now", "⚠ Queued — all tuners busy", or "★ Scheduled — next idle loop pick-up".
+- The summary delete button becomes **"Stop & Delete"** (+ `danger` class) when `recStarted`; stays **"Remove"** otherwise.
+- Tuner badge `#tun-{devId}` is updated in place with the new active/total count from `tunerActive`/`tunerTotal`.
+- No explicit `refreshGuide()` call — `/api/record`'s `addShow`/`updateShow` already broadcasts a `show_updated` guide-change event over SSE, which this same tab applies via `applyGuidePayload()` (including re-selecting the block and refreshing per-tuner dropdown bodies) just as `refreshGuide()` would have; calling both meant every Record rebuilt the grid server-side twice.
+
+---
+
+### Guide grid
+
+A cable-TV-style horizontal time grid. Desktop and mobile clients both get the full `GuideHours` window (default 24 h) — `winSec = GuideHours * 3600` regardless of UA. There is no UA-based branching left anywhere in the request path — `isDesktopUA`, the `isDesktop` parameter threaded through `buildGuideGridHTML`/`buildHTML`, and the `userAgent` parameter threaded through `route`/`routeOnMain` were all removed as dead code once UA no longer affected window size or which cached page HTML is served (see "HTML cache" above — one shared `cachedHTML` now covers all UAs); the server no longer parses `User-Agent` from request headers at all.
+
+**Window start:** `winStart = (nowTs / 1800) * 1800 - 3600` — floors to the nearest 30-minute boundary then subtracts one hour, giving a 60–90 minute lookback. `GuideStore.entries()` is called with `after: Date(winStart)` (not the default `after: Date()`) so shows that already ended but fall within the lookback are included. Gap periods with no guide data render as `.g-gap` divs (fully opaque `var(--bg)`) so the striped `.g-tl` background never shows through. On page load, `scrollToNow()` is called inside the `requestAnimationFrame` callback (alongside the auto-select IIFE) so the now-line sits ~25% from the left of the visible viewport after the first paint.
+
+**Live now-line:** `_winStart` and `_winSec` are baked into the page JS at render time. `nowPct()` recomputes the now-line position as `(Date.now()/1000 - _winStart) / _winSec * 100`, clamped to [0, 100]. `updateNowLine()` updates the `left` style on all `.g-now-bar` and `.g-now-tick` elements every **1 minute** via `setInterval` — and is also called once **immediately** at page-load time (right before the `setInterval` call). That immediate call matters: `GET /` serves `cachedHTML`, pre-rendered by `prebuildPageHTML()` at the last guide refresh, add/delete/pause/resume/edit/favorite-toggle, or recording start/stop (see "HTML cache" above — rebuilds are frequent in an active session, but nothing guarantees one happened recently if the guide has been quiet), so the now-line position baked into the HTML reflects whenever that prebuild last ran, not the moment this particular browser actually loaded the page — `setInterval`'s own first tick doesn't fire for a full 60s, so without the immediate call the line could sit stale for up to a minute after every fresh load. `refreshGuide()`'s DOM swap doesn't have this problem — `/api/guide-refresh` always calls `buildGuideGridHTML` live, so the now-line it bakes in is fresh at the moment of that specific request.
+
+**`refreshGuide()` must resync the window origin.** The grid header (`.g-hdr`, inside `.gi`) carries `data-winstart` / `data-winsec`. Because `refreshGuide()` swaps in a grid that the server rendered against a *fresh* `winStart` (it advances at each hour boundary), `refreshGuide()` re-reads those attributes from the newly-swapped `.g-hdr` and updates `_winStart`/`_winSec`. Without this, `nowPct()` would keep plotting against the stale page-load origin on the new grid and the now-line would drift ahead over time (visible after the guide sits open through an hourly `guide_refreshed`). It also auto-scrolls the guide if the now-line has drifted past **75%** of the viewport width, nudging it back to the 25% position — without disturbing users who have manually scrolled ahead (their now-line is near the left edge, well below the threshold).
+
+**Page staleness:** two guards run every 60 seconds via `checkFreshness()`: (1) if `Date.now()` exceeds the baked-in `_exp` timestamp (render time + 2 hours), the page hard-reloads; (2) `/api/ping` is fetched and its `version` field compared to the baked-in `_ver` — mismatch means a redeploy has occurred, triggering `location.reload()`. The version check catches redeployments within 60 seconds; the `_exp` expiry handles long-open stale tabs.
+
+`div.gi` `min-width` = `max(1200, winSec / 1800 * 100)` px — scales up for wider windows so program blocks never compress below a readable width.
+
+**Layout:**
+- `div.gw-outer` — flex child of body (`flex: 1; min-height: 0; display: flex; flex-direction: column`); grows to fill all remaining viewport height below the toolbar and summary card; `overflow: clip` clips the rounded border
+- `div.gw` — scroll container (`overflow: auto; flex: 1`); fills `.gw-outer` vertically so the guide always extends to the bottom of the window with no dead space
+- `div.gi` — inner, `min-width` scales with window (see above)
+- Sticky time-header (`top: 0; z-index: 10`)
+- Sticky channel column (`left: 0; z-index: 2`) — both data rows (`.g-ch`) and the header cell (`.g-hdr-ch`) are **125 px** wide. They must match so the `nowPct%` left offset maps to the same pixel position in both the time header and program rows.
+- Corner cell (`z-index: 11`) — flex row: "Ch" label (`.g-hdr-ch-lbl`) left, two icon buttons (`.g-hdr-btn`) right: **⊙** calls `scrollToNow()` (now-line to ~25% of viewport), **↺** calls `refreshGuide()` (scroll-preserving DOM swap — not a page reload). Sticky top+left, so the controls stay visible while scrolling the grid in any direction.
+
+**Lazy row rendering:** each `.g-row` carries `content-visibility: auto; contain-intrinsic-size: auto 55px`. The browser skips style/layout/paint for rows scrolled out of view and renders them on demand as they approach the viewport, so the initial paint costs only the ~12 on-screen rows instead of all ~100 — the dominant cost on a full guide (1300+ program blocks, per-row repeating-gradient backgrounds). `contain-intrinsic-size` reserves each skipped row's height so scrollbar geometry is correct before render; the `auto` keyword caches the real measured size after a row renders once. This applies to data rows only, not `.g-fav-sep` separators, and survives `refreshGuide()` DOM swaps since it is pure CSS. Requires a `content-visibility`-capable engine (Safari 18+/WKWebView on macOS 15+, Chrome 85+); older browsers degrade to rendering all rows up front (prior behavior).
+
+**Lazy heavy-data loading:** `.g-prog` blocks ship only light attrs (`data-title`, `data-start`/`data-end`, `data-device`/`data-num`/`data-chname`, `data-genre`, `data-filters`, `data-logo`, `data-series`, `data-managed`, `data-recording`) in the initial grid HTML. Heavy fields (Synopsis, poster `ImageURL`, episode title/number, original air date — `data-syn`/`data-poster`/`data-ep`/`data-date`) are fetched on demand via `/api/guide-detail/{devId}/{ch}/{winStart}/{winSec}`, one batched request per channel row. A page-level `IntersectionObserver` (`initRowObserver()`, root = `.gw`, `rootMargin: 400px`) watches every `.g-row`; when a row nears the viewport it fetches that channel's heavy data once, patches every matching `.g-prog`'s `dataset` in place, and `unobserve`s the row (heavy data for a given row never changes except across a `refreshGuide()` swap). Results are cached client-side in `_heavyCache`, keyed by `"device:channel:start"` — cache hits on a `refreshGuide()`-swapped row apply synchronously with no network round-trip. `fetchRowHeavy()` de-dupes concurrent requests for the same row via `_heavyRowsInFlight` (a `Map` of `"device:channel"` → the in-flight promise, not just a presence flag) so a second caller racing the first (e.g. the observer firing while a click's JIT fetch is also pending) chains onto the real fetch's result instead of resolving early with blank data. `showInfo()`'s poster/episode/date/synopsis rendering goes through `renderHeavyFields(el)` → `paintHeavyFields(el)`, which paints from cache/dataset immediately and falls back to a just-in-time single-row fetch (guarded by a per-element generation token, mirroring the existing `pi.dataset.pgen` idiom) for the case where a block is clicked before its row's observer has fired — e.g. a fast scroll-and-click, or the initial auto-selected "now" block, which runs inside `requestAnimationFrame` and may execute before `initRowObserver()`'s callback. `showInfo()` marks `.g-sel` on the clicked element *before* calling `renderHeavyFields()` so `paintHeavyFields()`'s selection check is accurate on the very first (synchronous) paint. `initRowObserver()` is re-run after every `refreshGuide()` DOM swap (new `.g-row` elements need fresh observation).
+
+**Rows:** one row per (device × channel). Cross-device deduplication is handled client-side by `setDev('')` on page load — it hides duplicate `GuideNumber` rows keeping the first-device occurrence, giving a clean "All" view.
+
+Each `.g-row` carries `data-dev`, `data-ch`, `data-gname` (`GuideName.lowercased()`), and `data-fav` (`"1"` for favorite channels, absent otherwise). `data-gname` is the key used by `signal_update` SSE events; `data-fav` is used by `setDev` to show/hide `.g-fav-sep` headers. Individual `.g-prog` blocks carry `data-inf="1"` when their guide entry's `SeriesID` matches a confirmed paid-programming ID — see Infomercial dimming below.
+
+**Favorites section:** favorite channels are sorted to the top of each device's channel list server-side. A `.g-fav-sep` separator row (amber `★ FAVORITES` label, `display:flex`) is inserted above the first favorite row per device and hidden via `setDev` when no visible favorite rows remain (e.g. another device selected). Favorite channel rows get a golden background tint via `color-mix(in srgb, var(--fav) 16%, var(--s1))` on `.g-ch` and a repeating gradient tint on `.g-tl`. A `☆`/`★` toggle button (`.g-fav-btn`) in each channel cell calls `toggleFav(evt, btn)` to POST `/api/toggle-favorite`.
+
+**Signal bars in channel column:** when `state.config.Signal_quality_enabled` and signal data exists for a channel, a 3-bar SVG (`class="g-sig"`, `viewBox="0 0 11 10"`, `width/height=10`) is baked into the `.g-ch` cell at page build time. Buckets map to fill levels: `good` → all 3 bars, `fair` → 2 bars, `poor` → 1 bar, `noData` → no SVG emitted. The `title` attribute carries `"Signal: {bucket}"` for hover. Bars are updated in-place on `signal_update` SSE events without a page reload.
+
+**`setDev()` and DOM caching**: `.g-row` NodeList is cached into `_rows` at page load and reused on every device switch — avoids repeated `querySelectorAll` calls. When `setDev(id)` is called with a **different** device ID than `curDev`, `_genreFilter` is reset to `''` and the `<select id="genre-sel">` is reset to the blank option, so each device starts with an unfiltered view.
+
+**Genre filter:** a `<select id="genre-sel">` (in `#genre-bar`, hidden unless the guide contains ≥2 distinct genres, new-episode programs, or infomercial programs) is populated at page load from unique `data-genre` values, with a **New** option (value `__new`) appended if any `data-new="1"` programs exist, and an **Infomercials** option (value `__inf`) appended if any `data-inf="1"` programs exist. `filterGenre(g)` sets `_genreFilter` and calls `applyGenreDim()`, which adds `.g-prog-dim` (35% opacity, `pointer-events: none` — dimmed and unselectable) to every program that doesn't match. In new-episode mode (`__new`), non-new programs dim. In infomercial mode (`__inf`), non-inf programs dim. In normal mode, non-genre-matching programs dim and infomercials are always dimmed. Rows are never hidden — only individual programs are dimmed. `setDev()` calls `applyGenreDim()` after row visibility changes so the dim state survives device switches and `refreshGuide()` DOM swaps.
+
+**Infomercial dimming:** individual `.g-prog` blocks whose guide entry `SeriesID` matches a confirmed paid-programming ID (`C11809220ENAPZK`, `C459763EN3L6D`) get `data-inf="1"` on the program element itself — not the row. A channel that airs one overnight infomercial slot is unaffected on its other blocks. By default these programs are dimmed and unclickable. Selecting **Infomercials** in the genre filter (`_genreFilter === '__inf'`) inverts this: inf programs become selectable and recordable, all non-inf programs dim instead.
+
+**Time header:** one tick per clock hour, aligned to hour boundaries via `stride(from: firstHour, through: winEnd, by: 3600)` where `firstHour = ((winStart + 3599) / 3600) * 3600`. Label uses `DateFormatter` template `"j"` (locale-preferred hour, e.g. `"8 PM"` or `"20"`). + red "now" bar.
+
+**Vertical gridlines:** CSS `repeating-linear-gradient` at every **8.3333%** of the timeline element width. Since the timeline spans `winSec` seconds, each gridline represents `winSec × 0.08333 / 60` minutes — 120 min for the default 24 h window (desktop and mobile alike).
+
+**Program block color coding:**
+
+Dark mode values (default). Light mode overrides follow below.
+
+| Class | Condition | Background | Border |
+|---|---|---|---|
+| `.g-prog-rec` | Currently recording | `#3c1818` | `#c03030` (red) |
+| `.g-prog-now` | On air (no genre) | `#424242` | `#787878` (grey) |
+| `.g-prog-sched` | Managed/scheduled | `#1a1a40` | `#4848c8` (blue) |
+| `.gg-drama` | Drama | `hsl(216,48%,36%)` | — |
+| `.gg-comedy` | Comedy | `hsl(47,48%,36%)` | — |
+| `.gg-news` | News | `hsl(342,43%,36%)` | — |
+| `.gg-sports` | Sports | `hsl(119,48%,33%)` | — |
+| `.gg-reality` | Reality | `hsl(25,48%,36%)` | — |
+| `.gg-movie` | Movie | `hsl(270,58%,38%)` | — |
+| `.gg-talk` | Talk | `hsl(173,43%,34%)` | — |
+| `.gg-children` | Children / Kids | `hsl(315,43%,35%)` | — |
+| `.g-prog` (default) | No genre | `#2c2c2c` | `#484848` |
+
+**Light mode overrides (`html.lm`):**
+
+| Class | Background | Border |
+|---|---|---|
+| `.g-prog-rec` | `#f8c0c0` | `#c02828` (red) |
+| `.g-prog-now` | `#bec2cc` | `#6870a0` (blue-grey) |
+| `.g-prog-sched` | `#c0c0f0` | `#4040c8` (blue) |
+| `.gg-*` genre | `hsl(hue, sat, 68–72%)` | `hsl(hue, sat, 46–50%)` |
+| `.g-prog-now.gg-*` / `.g-prog-sched.gg-*` | `hsl(hue, sat, 76–80%)` | `hsl(hue, sat, 46–50%)` |
+| `.g-prog` (default) | `#cbd0dc` | `#8590a8` |
+
+`.g-prog-dim` (genre filter active, non-matching program) overlays any of the above: `opacity: .35; pointer-events: none` — the block keeps its color but is dimmed and unselectable.
+
+State classes (rec / now / sched) take precedence over genre. `.g-prog-now.gg-*` two-class selectors override the grey fallback with genre-tinted now-playing colors (e.g. dark mode `.g-prog-now.gg-drama` → `hsl(216,52%,44%)`; light mode → `hsl(216,57%,78%)`). `.g-prog-sched.gg-*` selectors apply the same genre hue families to scheduled-show blocks with matching lightness. `.g-prog.g-sel` adds white border + glow.
+
+This table covers only the block's *background* — an entirely separate, independent layer (a colored `box-shadow` ring + corner badge, `.g-st-sched`/`.g-st-rec`/`.g-st-skip`/`.g-st-conflict`) sits on top without touching it; see "Status ring + badge" above. `will-skip` and `conflict` blocks have no dedicated background color of their own — they keep whichever of the three background classes above already applies (almost always `.g-prog-sched`) and are distinguished only by the ring/badge.
+
+**Data attributes on every program block:**
+
+| Attribute | Content |
+|---|---|
+| `data-title` | Show title |
+| `data-syn` | Synopsis, capped 220 chars |
+| `data-poster` | `entry.ImageURL` or `""` |
+| `data-ep` | `entry.episodeInfoLabel` or `""` |
+| `data-date` | Formatted `OriginalAirdate` or `""` |
+| `data-genre` | `entry.firstGenre` or `""` |
+| `data-start` | `entry.StartTime` (Unix int) |
+| `data-end` | `entry.EndTime` (Unix int) |
+| `data-device` | `device.DeviceID` |
+| `data-num` | `ch.GuideNumber` |
+| `data-chname` | `ch.GuideName` |
+| `data-logo` | Channel logo URL or `""` |
+| `data-series` | `entry.SeriesID` or `""` |
+| `data-managed` | `1` if managed, else `0` |
+| `data-recording` | `1` if currently recording, else `0` |
+| `data-new` | `1` when `isNewEpisode()` is true (first-run today or late-night after midnight), else absent |
+
+**NEW pill:** when `isNewEpisode(entry)` is true (OriginalAirdate, decoded as UTC year/month/day, matches today's local calendar date — or tomorrow's local date for 00:00–05:00 start times), a green `NEW` badge (`.g-new-tag`, `background:#27ae60`) appears inline with the title inside a `.g-ti-row` flex row. The title (`flex: 0 1 auto`) shrinks to fit; the pill (`flex-shrink: 0`) stays compact immediately after the title text. `data-new="1"` is also set on the block for the genre filter.
+
+**Status ring + badge classes:** no `<div>` child element — the marker is a `box-shadow` ring plus a `::after` badge glyph applied directly to the `.g-prog` element via one of four mutually-exclusive classes:
+- `.g-st-sched` (blue `#3b93ff`, ⏱) — managed/scheduled show
+- `.g-st-rec` (red `#ff5a5a`, ⏺, pulsing) — currently recording
+- `.g-st-skip` (slate `#8a92a3`, ⏭) — already recorded, will skip (see below)
+- `.g-st-conflict` (orange `#ff9500`, ⚠) — scheduled but can't get a tuner (see below)
+
+Precedence: recording > will-skip > conflict > scheduled — see "Status ring + badge" above for the full rationale (why VCR glyphs instead of color alone, why not stoplight gold/red/green).
+
+**Managed show matching:** `buildHTML` constructs a `ManagedGuideMatcher(activeManagedShows: activeMgd)` to decide which blocks get `.g-st-sched` and the `data-managed="1"` attribute. `activeMgd` is active, non-paused shows only; the same exclusion applies in `/api/now.json`'s `isScheduled` field so the two paths agree.
+
+The four matching tiers (seriesID → title fallback → datetime `device:channel:HH:MM` → single `device:channel:epoch`) are documented in [Models.md — ManagedGuideMatcher](Models.md). `dateTime` shows are matched by local-time slot so every upcoming weekly airing is flagged, not just the one stored in `show_next`.
+
+**Recording flag scoping:** `isRecCh` is scoped to the current device (`recChannelsByDevice[device.DeviceID]`). A recording on device A does not flag the same channel number on device B.
+
+`pendingRecChannelsByDevice` supplements `recChannelsByDevice` with shows that have passed `show_next` but whose idle-loop recording start hasn't fired yet (condition: `show_active && !show_paused && !show_recording && show_next <= now && show_end > now`). This means a guide cell turns red (`.g-prog-rec`) immediately after a web Record tap on a live show — before the next idle loop tick marks `show_recording = true`. Scoped to device the same way as `recChannelsByDevice`.
+
+**Managed show data attributes:** `owner = guideMatcher.owner(for: e)` (see [Models.md — ManagedGuideMatcher](Models.md)) locates the owning `Show` record and embeds its config on the block for use by the edit modal; `isMgd` is just `owner != nil`:
+
+| Attribute | Content |
+|---|---|
+| `data-show-id` | `show.show_id` |
+| `data-show-type` | `"single"` / `"dateTime"` / `"seriesChannel"` / `"seriesAll"` |
+| `data-show-paused` | `1` / `0` |
+| `data-show-length` | `show.show_length` (minutes) |
+| `data-show-bonus` | `1` / `0` |
+| `data-show-transcode` | `show.show_transcode` |
+| `data-show-seriesid` | `show.show_seriesid` |
+| `data-show-airdays` | Comma-joined `show.show_air_date` |
+| `data-show-failcount` | `show.show_fail_count` |
+| `data-show-failreason` | `show.show_fail_reason` |
+| `data-show-recording` | `1` if recording, `0` otherwise |
+
+`owner(for:)` uses the exact same tiered lookup the flag itself is derived from (SeriesID → title fallback → dateTime slot → single slot — see Models.md), so the flag and the embedded edit attributes can never disagree about which show a block belongs to. This replaced an earlier, separately-maintained `findManagedShow(e, ch)` lookup that only checked SeriesID for series shows (no title fallback) — meaning a series entry whose guide data happened to lack a SeriesID could get flagged managed (via the title-fallback tier the boolean flag already used) but resolve to no owner at all, leaving the Edit button unable to pre-fill from the guide for that block. `owner(for:)` closes that gap: since it shares the identical tiers, a title-fallback match now always populates the same `data-show-*` attributes.
+
+If no match is found at all (e.g. a series show whose guide entry has no SeriesID *and* no title match), the block still gets `data-managed="1"` and the `.g-st-sched` ring/badge but no `data-show-*` edit attrs — the Edit button will not be pre-filled from the guide for that block.
+
+---
+
+### Per-tuner dropdown (`#tdrop-{devId}`)
+
+Each tuner box's ▾ toggles an absolute-positioned panel listing **that tuner's own** shows,
+built by `buildTunerShowsHTML(state:, deviceId:)` (filters every section to
+`show.hdhr_record == deviceId`). Sections (`.sp-sec`) separated by `.sp-div` dividers — empty
+sections are omitted:
+- **Recording** — that tuner's `recordingShows`; red `●` prefix (`.sp-rec`); channel cell appends **"· Ends 10:00 PM"** (`state.shortTime(show.show_end)`).
+- **Up Next** — that tuner's first `activeShows` entry by `show_next` ascending; relative time in accent color.
+- **Scheduled** — that tuner's remaining `activeShows`.
+- **Paused** — that tuner's `pausedShows`; `⏸` prefix.
+
+Empty → `<div class="sp-empty">No shows on this tuner.</div>`. Each `.sp-row` carries `data-dev`
++ the show's `data-*` and an `onclick="openEditShow(this)"`. Offline/absent tuners use the same
+builder, so their assigned shows still appear in their dropdown even though they can't record.
+
+Update paths: add/remove/edit/favorite-toggle arrive as `show_*`/`favorite_toggled`/`guide_refreshed`
+SSE events carrying the rebuilt `tdrop` object (all devices) via `applyGuidePayload`, which swaps
+each `#tdrop-body-{dev}` in place (see "Guide-change fragment push" above); a recording start/stop
+instead pushes a single-device `tdrop`/`tdropDev` in its SSE event and the client swaps just
+`#tdrop-{tdropDev}`.
+
+---
+
+## JavaScript — key functions
+
+| Function | Purpose |
+|---|---|
+| `showInfo(el)` | `onclick` on program blocks; reads `el.dataset`, populates summary panel, sets globals |
+| `closeSummary()` | Hides summary, restores placeholder, clears `.g-sel` |
+| `postJSON(url,payload)` | Shared POST helper — `fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})`. Used by all 7 mutating actions (`confirmRecord`, `doDelete`, `doEditPause`, `doEditReset`, `confirmEdit`, `doEditDelete`, `toggleFav`); each still handles its own response/error path since those differ enough per action (e.g. `confirmRecord`'s `r.text()` fallback on a non-JSON error body) that only the fetch-construction boilerplate is shared. |
+| `refreshGuide(selOverride?)` | Partial DOM refresh: saves `.gw` scroll + selected entry; fetches `/api/guide-refresh`; swaps `.gi`, `#sum-ph`, and each `.tdrop` body (`#tdrop-{devId}`) via `applyGuidePayload()`; resyncs `_winStart`/`_winSec` from the new `.g-hdr` (so the now-line doesn't drift); restores scroll; re-selects prior entry. Only called by the manual **↺** refresh button and the SSE handler's fallback for an unrecognized event shape — no user action calls it directly anymore (see line ~300 above and the "Guide-change events" SSE section for why). Optional `selOverride` object would patch `dataset` attrs on the re-selected block before `showInfo()` runs, but no current caller passes one. |
+| `doRecord()` | Opens record modal; prefills the title input; pre-checks day-of-week button matching guide entry (Day row shown for `single`/`dateTime`); pre-checks Bonus Time for sports entries when `_bonusEnabled`; sets transcode to `_defaultTranscode`; shows tuner-full warning if applicable; resets the airings cache/generation counter |
+| `cancelRecord()` | Hides modal |
+| `loadAirings(seriesId, gen)` | Fetches `/api/airings/{seriesId}` (cached per series in `_airCache`); discards the response if `gen` no longer matches `_airGen` (modal was reopened for a different program); renders via `renderAirings()` |
+| `renderAirings(list)` | Filters out the currently-selected airing (matching `ch`+`start`), stores the filtered array in `_airCurrent` (index-addressed by each row's `ondblclick`), hides `#rm-airings` and clears `#rm-airings-list` if nothing remains, else renders up to 4 `Day time · Ch N Name · episode info` rows |
+| `switchAiring(idx)` | Looks up `_airCurrent[idx]`, re-anchors `_d`/`_n`/`_s`/`_e`/`_genre`/`_title`/`_entryDow` to it, updates the title input + `Ch N · Name · time` line + tuner-full warning, then calls `renderAirings(_airCache[_ser])` again so the list swaps to reflect the new selection |
+| `confirmRecord()` | Collects `airDays` from `#rm-days`, `transcode` from `#rm-transcode`, and the trimmed title from `#rm-title-in` (included only if edited); POSTs `/api/record`; on success: `.g-prog-rec` + `.g-st-rec` (red, pulsing) if `recStarted`, `.g-prog-sched` + `.g-st-sched` (blue) otherwise. Delete button becomes **"Stop & Delete"** (+ `danger` class) when `recStarted`, stays **"Remove"** otherwise. Updates tuner badge `#tun-{devId}` in place. No explicit `refreshGuide()` — `/api/record`'s broadcast SSE event covers the summary panel/dataset update. |
+| `updateDaysVisibility()` | Shows `#em-days-row` for `single` and `dateTime` types (label "Day"/"Days"); hides for series types |
+| `toggleDay(btn)` | Toggles a day-button selection in the edit modal; prevents deselecting the last selected day |
+| `doDelete()` | POSTs `/api/delete`; removes status/color classes from block, restores Record button; no explicit `refreshGuide()` — `deleteShow()` already broadcasts `show_deleted` over SSE |
+| `doEditFromGuide()` | Reads `data-show-*` attrs from selected `.g-prog` block; calls `openEditShow()` |
+| `openEditShow(el)` | Populates and opens `#edit-modal` from `el.dataset`; handles both guide blocks and schedule popover rows |
+| `closeEditShow()` | Hides `#edit-modal` |
+| `confirmEdit()` | POSTs `/api/edit`; closes modal on success; no explicit `refreshGuide()` — `handleEdit`'s `updateShow` already broadcasts `show_updated` over SSE |
+| `setDev(id)` | Filters guide rows by `data-dev`; empty string = deduped single-device fallback (multi-tuner bootstraps to a real `defaultDev`, not `''`); uses cached `_rows` NodeList; calls `applyGenreDim()` then shows/hides `.g-fav-sep` separators |
+| `filterGenre(g)` | Sets `_genreFilter` and calls `applyGenreDim()` |
+| `applyGenreDim()` | Clears all `.g-prog-dim`. In new-episode mode (`__new`): dims non-new programs. In infomercial mode (`__inf`): dims all non-inf programs. In normal mode: dims programs that fail the genre filter OR have `data-inf="1"`. Rows always remain visible. |
+| `scrollToNow()` | Scrolls `.gw` so the now-line sits ~25% from the left of the viewport; corner-cell ⊙ button and page load both call it |
+| `toggleFav(evt, btn)` | `onclick` on `.g-fav-btn` star buttons; reads `data-dev` / `data-ch` from parent `.g-row`; POSTs `/api/toggle-favorite` — no explicit `refreshGuide()` call, `handleToggleFavorite` already broadcasts `favorite_toggled` over SSE |
+| `toggleTunerDrop(devId)` | Toggles that tuner's `#tdrop-{devId}` dropdown; closes any other open `.tdrop` first. A document-level click handler closes open dropdowns on any click outside a `.tuner-box`. |
+| `devFull(devId)` | Returns true if `tuners[devId].a >= tuners[devId].t` |
+| `showTunerInfo(devId, anchor)` | Opens tuner popover anchored below the clicked badge; renders per-tuner rows immediately from `recsByDev`, then fires async `/api/now-airing` fetches to enrich external stream rows with guide title, episode, poster, and end time |
+| `closeTunerPop()` | Hides tuner popover |
+| `goToShow(ch)` | Closes tuner popover, finds the currently-airing `.g-prog` block for `ch`, scrolls it into view, and calls `showInfo()` to select it |
+| `gc(genre)` | Maps genre → HSL background for summary panel |
+| `ft(date)` | Formats Date as `"H:MM AM/PM"` |
+| `so(id, val)` | Shows element with textContent, or hides if falsy |
+| `hej(s)` | HTML-escapes a string for safe `innerHTML` concatenation (`&`, `<`, `>`) — used in the tuner popover where values come from server-side data |
+
+**Globals:** `_d` (deviceId), `_n` (guideNumber), `_s` (startTime), `_e` (endTime), `_ser` (SeriesID), `_genre` (first genre string), `_title` (guide title), `curDev` (active device filter), `_genreFilter` (active genre filter, `''` = none) — set by `showInfo` (except `_genreFilter`, set by `filterGenre`), consumed by `doRecord`/`doDelete`/`confirmRecord`/`applyGenreDim`. `_genre` is used by `doRecord()` to pre-check Bonus Time for sports entries; `_title` prefills `#rm-title-in` and is the baseline `confirmRecord()` diffs the edited value against. Note `_d`/`_n`/`_s`/`_e`/`_genre`/`_title` are also reassigned by `switchAiring()` while the modal is open — they represent "whichever airing the modal is currently scoped to," not necessarily the guide block that was clicked to open it. `_bonusEnabled`/`_defaultTranscode` (config-derived, baked into the page like `_bonusMins`), `_entryDow` (day-of-week of the modal's current anchor airing, used for the Day row's Single-type preselection), and `_airCache`/`_airGen`/`_airCurrent` (Other Upcoming Airings cache, staleness guard, and last-rendered filtered array) are also page-level globals used by the record modal.
+
+**Embedded JS data:**
+- `var tuners` — `{deviceId: {t: total, a: active, surl: "http://ip/status.json"}, …}` — tuner counts from fresh `/status.json` fetch
+- `var recsByDev` — `{deviceId: [{tuner, title, ch, chname, ip, idle, rec, endTime}, …], …}` — per-tuner occupancy detail for popover. `ip`: client IP for external streams not matched to our recordings; `idle`: `"1"` when tuner has no channel locked; `rec`: `"1"` when tuner is running one of our recordings; `endTime`: Unix timestamp of recording end (from `show_end`) when `rec==="1"`
+
+Both variables are serialised via `JSONSerialization` (not string interpolation) and passed through `jsEscapeForScript()` before embedding in the `<script>` block. This replaces `<`, `>`, and `&` with `\uXXXX` escapes so a show title or device ID containing `</script>` cannot terminate the script element. Device filter buttons use `onclick="setDev(this.dataset.dev)"` / `onclick="showTunerInfo(this.dataset.dev,this)"` — the DeviceID is read from the already-HTML-escaped `data-dev` attribute rather than interpolated into a JS string literal.
+
+---
+
+## JSON schema — `/api/now.json`
+
+```swift
+struct NowEntry: Encodable {
+    var deviceId, guideNumber, guideName, title: String
+    var hd: Bool
+    var episodeTitle: String?
+    var startTime, endTime: Int      // Unix timestamps
+    var imageURL, channelLogoURL: String?
+    var isRecording, isScheduled: Bool
+}
+```
+
+Encoded with `JSONEncoder` `.prettyPrinted`.
+
+---
+
+## mDNS / Bonjour
+
+When the listener reaches `.ready`, it advertises via `NWListener.Service`:
+
+| Field | Value |
+|---|---|
+| Service type | `_http._tcp` |
+| Service name | `"hdhrVCR+"` |
+| TXT record | see below |
+
+**TXT record keys:**
+
+| Key | Value | Example |
+|---|---|---|
+| `path` | `/` | `/` |
+| `port` | Web server port | `1980` |
+| `rec`, `rec2`, … | `"Title · Channel · DeviceID [· tunerN]"` for each active recording | `"Jeopardy! · 5.1 · 105404BE · tuner0"` |
+| `next` | `"Title · Channel · DeviceID · in Xh Ym"` for the nearest upcoming show | `"60 Minutes · 8.1 · 105404BE · in 2h 15m"` |
+
+**DeviceID** is the 8-character hex tuner ID (e.g. `"105404BE"`) stored on each show as `hdhr_record`. For active recordings, `show_tuner_resource` (e.g. `"tuner0"`) is appended when available — populated ~1.5 s after recording starts from the `X-HDHomeRun-Resource` response header.
+
+All values are truncated to 120 characters. The TXT record is refreshed on `.ready` and on every idle loop tick. `listener?.service` reassignment updates Bonjour in-place without restarting the listener. Advertisement is withdrawn when `stop()` calls `listener?.cancel()`.
+
+---
+
+## Security
+
+**Subnet guard:** `NWListener` binds to all interfaces. Every incoming connection is checked in `isLocalAddress()` before any data is read. Non-LAN IPs get `conn.cancel()` with zero bytes returned.
+
+`isLocalAddress()` handles both IPv4 and IPv6:
+- **IPv4:** walks `getifaddrs()` AF_INET interfaces, applies netmask comparison
+- **IPv6:** strips zone ID suffix (`%en0`), walks AF_INET6 interfaces, applies 16-byte prefix mask comparison
+- **Loopback:** `127.0.0.1` and `::1` unconditionally allowed; IPv4-mapped loopback `::ffff:127.0.0.1` is normalised to `127.0.0.1` before the check
+
+**Request size cap:** `accumulate()` rejects any request whose accumulated bytes exceed 128 KB (`maxRequestBytes`) — both on an oversized `Content-Length` header and on total buffer growth — returning `413 Content Too Large`. This prevents memory exhaustion from slow or malicious LAN clients.
+
+**HTML/JS injection prevention:** see [HTML escaping](#html-escaping) below for the two escaping paths (`he()` for HTML attributes, `jsEscapeForScript()` for JSON blobs in `<script>` tags) and the client-side `hej()` helper.
+
+**No authentication** — LAN-only tool. Settings warns: *"Local network access only. No authentication. Do not expose this port to the internet."*
+
+---
+
+## HTML escaping
+
+All user-derived strings pass through `he(_ s: String)` (defined in `GuideViewHelpers.swift`) before HTML interpolation. Escapes `& < > "`. JS reads via `el.dataset.*` which auto-decodes, so no double-decoding needed. Device filter `onclick` handlers use `this.dataset.dev` (already HTML-escaped) instead of interpolating `DeviceID` into a JS string literal.
+
+JSON blobs embedded inside `<script>…</script>` (`var tuners`, `var recsByDev`) additionally pass through `jsEscapeForScript()` (defined in `WebServer.swift`), which replaces `<`, `>`, and `&` with their `\uXXXX` JS Unicode escapes. `JSONSerialization` does not escape these characters by default, and browsers treat `</script>` as an end-tag even inside a JS string literal.
+
+Client-side `innerHTML` concatenation (tuner popover rows) uses the page-local `hej(s)` JS helper — same escaping, in the browser. Show titles, channel numbers, and tuner names all go through it there.
+
+---
+
+## Connection model
+
+- `NWListener` runs on a private `DispatchQueue` (`hdhrVCRplus.webserver`, `.utility`).
+- Each connection uses an **accumulating reader** (`accumulate(conn:buffer:)`) that loops `conn.receive` calls until:
+  1. `\r\n\r\n` is found (headers complete)
+  2. `Content-Length` header is parsed
+  3. That many body bytes have arrived
+  
+  This correctly handles POST requests where the browser delivers headers and body in separate TCP segments.
+
+- **128 KB cap:** any request whose total buffered bytes exceed `maxRequestBytes` (128 KB), or whose `Content-Length` exceeds that limit, is rejected immediately with `413 Content Too Large`. The buffer is grown via `Data.append()` (in-place when only one reference exists) rather than `+` to avoid O(n²) copying.
+- The `\r\n\r\n` separator is a `private static let httpSep` constant so no allocation occurs per receive callback.
+- After assembly: method + path parsed from request line. If path is `/api/events`, `registerSSE(conn)` is called and the connection is kept alive indefinitely (see SSE section). Otherwise a `Task` hops to `@MainActor`, response built, `send()` called from network queue.
+- `send()` writes a single HTTP/1.1 response `Data` packet with `isComplete: true` — this marks the end of *this response's* content on the NWConnection; it does **not** by itself send a TCP FIN or force the connection closed (verified empirically — `curl --next` and raw sequential-request sockets both reuse the connection across responses sent this way). Whether the connection actually closes is controlled entirely by the `Connection` header logic below and the explicit `conn.cancel()` calls in `send()`'s completion handler.
+- **TCP_NODELAY:** the NWListener is created with `NWProtocolTCP.Options().noDelay = true` to disable Nagle's algorithm, ensuring response bytes are flushed immediately rather than held for coalescing.
+
+**HTTP/1.1 keep-alive:** the connection is reused across requests **only** when the request is one we can fully frame and safely follow with another response — all of: HTTP/1.1, method `GET` or `POST` (not `HEAD`/others, whose response-body expectations would desync a reused socket), a valid non-negative `Content-Length`, no leftover/pipelined bytes past the body, and the client didn't send `Connection: close`. When all hold, the response carries `Connection: keep-alive` + `Keep-Alive: timeout=30` and `send()`'s completion handler loops back into `accumulate()` on the *same* `NWConnection` (starting from an empty buffer — the reuse gate requires no leftover bytes). Anything else (HTTP/1.0, HEAD, a mis-framed/chunked/oversized body, pipelined writes, or an error response) falls back to `Connection: close` — the pre-keep-alive default — which is what keeps those cases from hanging or corrupting the socket rather than trying to serve them on a reused connection. Error responses (`.notFound`/`.badRequest`/`.payloadTooLarge`) always close regardless of the caller, because a framing failure may leave unread bytes that would misparse the next request.
+
+**Idle close:** `accumulate()` arms a fresh idle-close `DispatchWorkItem` (`idleCloseSeconds` = 30s) before *every* `conn.receive`, cancelled the instant real bytes arrive; the next `accumulate()` call arms a new one. This bounds every state where the server waits on the client — initial connect, a partially-sent request, and the gap between kept-alive requests — so a slow, silent, or abandoned client can't pin a socket open. SSE (`/api/events`) requests flow through `accumulate()` to be read like any other, but once dispatched to `registerSSE()` they leave the request-reuse loop and manage their own indefinite-lifetime connection (kept warm by `sseKeepalive`, not the idle timer).
+
+**stop() closes everything:** every accepted connection is tracked in `liveConns` (registered in `handleConnection`, deregistered via each connection's `stateUpdateHandler` on `.cancelled`/`.failed`). `stop()` cancels all of them alongside the listener and SSE connections — without this, a warm kept-alive connection would keep being served (including state-mutating POSTs) after the web server is disabled or its port changed.
+
+This all exists because every request without keep-alive pays a full TCP handshake before any HTTP bytes can move — on `localhost` that's sub-millisecond and invisible, but on a real LAN Wi-Fi client it's the dominant cost for a page that fires ~20 lazy `/api/guide-detail` requests on load (see "Lazy heavy-data loading" above). Verified via Chrome DevTools Protocol (`Network.responseReceived`'s `connectionReused`/`connectionId`): 20 requests for a full guide load collapse to 6 underlying TCP connections (Chrome's per-host cap), 14 of them explicitly marked reused — versus 19-20 separate connections before this existed.
+
+**gzip compression:** `accumulate()` parses `Accept-Encoding`; when the client supports gzip and an `.ok` body is ≥ 1400 bytes, `send()` compresses it (`Content-Encoding: gzip` + `Vary: Accept-Encoding`). The guide page shrinks ~1.1 MB → ~160 KB — the dominant cost for LAN Wi-Fi clients. Implementation: libcompression `COMPRESSION_ZLIB` (raw DEFLATE) wrapped in a gzip container (10-byte header + CRC-32/ISIZE trailer, table-based CRC in `WebServer.crc32`). Falls back to uncompressed if compression fails or wouldn't shrink the payload. Already-compressed image responses (channel icons, app icon PNG) are never gzipped. `GET /`'s response is the one exception to "compressed on every request" — see `.okPrecompressed` below.
+
+**`WebResponse` cases:**
+
+| Case | HTTP status | Use |
+|---|---|---|
+| `.ok(contentType:body:)` | 200 OK | Successful GET or POST; gzip-compressed by `send()` when client supports it and body ≥ 1400 bytes |
+| `.okPrecompressed(contentType:raw:gzip:)` | 200 OK | `GET /` only — both the raw and already-gzipped bodies were computed once in `prebuildPageHTML(state:)` (`cachedHTML`/`cachedHTMLGzip`); `send()` just picks one based on `Accept-Encoding` instead of re-running DEFLATE per request |
+| `.notFound(String)` | 404 Not Found | Unknown path |
+| `.badRequest(String)` | 400 Bad Request | POST with missing required fields |
+| `.payloadTooLarge(String)` | 413 Content Too Large | Request body exceeds 128 KB |
+
+---
+
+## Tuner occupancy
+
+`buildHTML()` bakes tuner counts from `state.activeTunerCount(for:)` (= `max(hardware-polled deviceTunerOccupancy count, recordingShows + in-app VLC stream)`, via the shared `computeDevTuners`) and `device.TunerCount` (total slots) — not `recordingShows` alone, which would miss a tuner locked by another machine running this app against the same physical device, or the in-app VLC stream. These are always current at render time.
+
+On SSE connect, `pushFreshTunerCounts()` fires immediately: it reads `state.activeTunerCount(for:)` per device on `@MainActor` and broadcasts a `tuner_update` event. This corrects the baked-in counts for any client that loads the page before a recording starts — the badge updates within milliseconds of SSE connection rather than waiting for the next recording event or idle tick.
+
+`deviceTunerOccupancy` (populated by `fetchDeviceStatus` in the idle loop) is used for the tuner popover detail rows — per-tuner channel and title — not for the badge count. `teardownRecordingState` also writes into it directly on a recording stop, clearing the just-released tuner's `VctNumber` to `nil` immediately rather than waiting for the next idle-loop poll — otherwise `activeTunerCount`'s `max(hardwarePolledCount, recordingShows+vlc)` could transiently over-report that tuner as still occupied for the ~1.5s until the poll catches up.
+
+---
+
+## AppState integration
+
+```swift
+let webServer        = WebServer()
+@Published var webServerRunning: Bool    = false
+@Published var webServerError:   String? = nil
+
+func setupWebServer()   // starts/stops based on config.Web_server_enabled; called at startup and on Settings save
+func quit()             // calls webServer.stop()
+```
+
+`onAirNow(for:at:)` is shared between `WatchNowView` and `WebServer.buildHTML`.
+
+`addShowFromGuide`/`addShow` and `deleteShow` called by the web handlers are the same functions used throughout the app — no web-specific recording logic.
+
+`broadcastEvent` is called directly for `signal_update`/`tuner_update` — events that don't carry guide HTML.
+
+`broadcastRecordingEvent` is called from `AppState` for `recording_started` and `recording_stopped` — see the SSE "Events pushed" table above for what it builds and embeds (`sumPh`/`tdrop`/`tdropDev`).
+
+`broadcastGuideChangeEvent` is called from `AppState` (`refreshGuides`, `addShow`, `skipRecording`, `pauseShow`, `resumeShow`, `deleteShow`, `updateShow`) and from `WebServer` handlers (`handleToggleFavorite`) after state changes that affect the grid — see "Guide-change fragment push" above for what it builds. `handleDelete`/`handleEdit` do not broadcast themselves; they rely on `deleteShow`'s/`updateShow`'s own broadcast so a web-initiated delete or edit doesn't fire the event twice. `addShow` and `updateShow` broadcasting internally (rather than leaving it to each caller) is what makes this unconditional for every add/edit path, not just the web ones — see the `show_added`/`show_updated` notes above.
+
+`broadcastDeviceBarEvent` is called from `AppState.probeForNewDevices` for `deviceOnline`/`deviceOffline` (a device recovering after being missed, or a newly-discovered device) — see the SSE events table above for the `devbar` payload it builds and why.
+
+`guide_refreshed` is broadcast from `AppState.refreshGuides()` when at least one device returned guide data; connected clients apply the pushed grid/sumph/tdrop payload directly (no fetch needed).
+
+---
+
+## Settings (SettingsView — Web Server category)
+
+- **Toggle** — `Web_server_enabled` (default `false`)
+- **Port field** — `Web_server_port` (default `1980`; validated 1025–65534; invalid values block Save)
+- **Access row** — shown when `state.webServerRunning == true`; LAN IP + port as selectable monospaced text with `Open` link; uses `availableNetworkInterfaces()`, skipping `utun` interfaces. Link uses IP directly (`http://x.x.x.x:port`) to avoid browser HTTPS upgrade of `.local` hostnames.
+- **Error banner** — shown when `state.webServerError` is non-nil
+
+---
+
+## AppConfig fields
+
+```swift
+var Web_server_enabled: Bool = false
+var Web_server_port:    Int  = 1980
+```
+
+---
+
+## Testing and mocking API calls
+
+The web server runs on `localhost:1980` (or whatever port is configured). All routes are plain HTTP, so `curl` covers every endpoint without a browser.
+
+### Step 1 — get real values to use
+
+The easiest source is `/api/now.json`, which shows live on-air entries with the exact field values the record endpoint expects:
+
+```bash
+curl -s http://localhost:1980/api/now.json | python3 -m json.tool | head -40
+```
+
+Sample output:
+```json
+[
+  {
+    "deviceId": "105404BE",
+    "guideNumber": "5.1",
+    "guideName": "KNBC",
+    "title": "Local News at 11",
+    "hd": true,
+    "startTime": 1748822400,
+    "endTime": 1748826000,
+    "isRecording": false,
+    "isScheduled": false
+  }
+]
+```
+
+Use `deviceId`, `guideNumber`, and `startTime` directly in the POST bodies below.
+
+For entries that are **not currently airing** (future guide slots), open the guide page in a browser, right-click a program block → **Inspect Element** and read the `data-device`, `data-num`, and `data-start` attributes directly off the element.
+
+---
+
+### POST /api/record — schedule a recording
+
+```bash
+# Single episode
+curl -s -X POST http://localhost:1980/api/record \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"105404BE","guideNumber":"5.1","startTime":1748822400,"showType":"single"}' \
+  | python3 -m json.tool
+```
+
+```bash
+# Series — any channel
+curl -s -X POST http://localhost:1980/api/record \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"105404BE","guideNumber":"5.1","startTime":1748822400,"showType":"seriesAll"}' \
+  | python3 -m json.tool
+```
+
+```bash
+# Title override — omit "title" entirely to keep the server's own SeriesID suffix stripping
+curl -s -X POST http://localhost:1980/api/record \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"105404BE","guideNumber":"5.1","startTime":1748822400,"showType":"single","title":"My Custom Title"}' \
+  | python3 -m json.tool
+```
+
+**Expected success:**
+```json
+{"ok": true, "title": "Local News at 11", "tunerFull": false, "recStarted": false, "tunerActive": 1, "tunerTotal": 2}
+```
+
+**Expected failure (wrong startTime):**
+```json
+{"ok": false, "error": "Guide entry not found"}
+```
+
+**Expected 400 (missing field):**
+```
+Missing required fields: deviceId, guideNumber, startTime
+```
+
+---
+
+### GET /api/airings/{seriesId} — other upcoming episodes
+
+```bash
+curl -s http://localhost:1980/api/airings/EP000000012345 | python3 -m json.tool
+```
+
+**Expected success:**
+```json
+{"airings":[{"start":1752182400,"end":1752186000,"ch":"4.1","chName":"KOMO","ep":"S01E13 · Episode Name","device":"105404BE","genre":"Kids","chLogo":"https://img.hdhomerun.com/channels/US31262.png","title":"Local News at 11"}]}
+```
+
+**Unknown/absent series:**
+```json
+{"airings":[]}
+```
+
+---
+
+### POST /api/delete — remove a show
+
+`title` is used as a fallback match for series shows; `deviceId` + `guideNumber` identify recording shows precisely.
+
+```bash
+curl -s -X POST http://localhost:1980/api/delete \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"105404BE","guideNumber":"5.1","startTime":1748822400,"title":"Local News at 11"}' \
+  | python3 -m json.tool
+```
+
+**Expected success:**
+```json
+{"ok": true, "title": "Local News at 11"}
+```
+
+**Expected failure (show not in schedule):**
+```json
+{"ok": false, "error": "Show not found"}
+```
+
+---
+
+### GET /api/now.json — on-air listing
+
+```bash
+curl -s http://localhost:1980/api/now.json | python3 -m json.tool
+```
+
+Returns an empty array `[]` when no guide data is loaded (device not yet discovered or guide fetch failed).
+
+---
+
+### GET / — full guide page
+
+```bash
+# Fetch and inspect raw HTML size
+curl -s http://localhost:1980/ | wc -c
+
+# Check HTTP headers only
+curl -sI http://localhost:1980/
+```
+
+---
+
+### Device-level mocking with mock_hdhr.py
+
+`tools/mock_hdhr.py` adds a second fake HDHomeRun device (ID `FFFF0001`) at `127.0.0.2`. It proxies all requests to the real device so guide data, lineups, and recordings are real — only the device identity is spoofed. This lets you test multi-device logic (device switcher, per-device tuner counts, channel dedup) without a second physical tuner.
+
+```bash
+# Normal: second device mirrors the real one
+sudo python3 tools/mock_hdhr.py
+
+# Simulate broken lineup (no channel list)
+sudo python3 tools/mock_hdhr.py --bad-lineup
+
+# Simulate broken guide data
+sudo python3 tools/mock_hdhr.py --bad-guide
+
+# Both: no lineup AND no guide (tuner fully non-functional)
+sudo python3 tools/mock_hdhr.py --bad-tuner
+```
+
+Stop with **Ctrl+C** — the loopback alias (`127.0.0.2`) is removed automatically.
+
+With the mock running, the web server will show two devices in the switcher bar and a combined channel list in the guide grid.
+
+**Gotcha — `FFFF0001` collision with a leftover config test device.** This mock's hardcoded device ID (`FFFF0001`) is the same ID a fake EXTEND device sometimes left sitting in a dev config points at (kept intentionally to exercise the "tuner no longer detected" edit-modal path above — see `tools/mock_scenario.py` below, and the "Web guide offline devices" invariant in `CLAUDE.md`). If a show in `state.shows` references `hdhr_record: "FFFF0001"` and you start `mock_hdhr.py`, that device suddenly becomes *detected* (real mDNS + UDP responses), so the show stops showing the not-detected edit-modal banner for as long as the mock runs. Expected, not a bug — just worth knowing before you go looking for why that banner disappeared.
+
+---
+
+### Scenario mocking with mock_scenario.py
+
+`tools/mock_scenario.py` plants mock states in the **running app** over its own live web/guide API — no root, no fake device, no second tuner. It reads the real guide and either schedules `[MOCK] `-prefixed shows or plants a fake "already recorded" stub file, then can clean up after itself. Verified working end-to-end (2026-08-01): `record-test` schedules a real now-airing entry and confirms the recorder actually writes growing bytes before cleaning up; `conflict` schedules N+1 overlapping shows on an N-tuner device and confirms the conflict; `clean` removes only its own `[MOCK]`-titled shows and `19700101_0000`-signed files.
+
+```bash
+tools/mock_scenario.py list                    # upcoming managed airings mockable via `duplicate`
+tools/mock_scenario.py duplicate [--series X]   # plant a fake "already recorded" file → green skip flag
+tools/mock_scenario.py conflict [--device X]    # schedule overlapping shows on one tuner → conflict
+tools/mock_scenario.py record-test [--series X] # schedule a now-airing entry, verify it records, self-clean
+tools/mock_scenario.py clean                    # remove everything the tool created
+```
+
+Needs the app running with the web server on; `duplicate` also needs Series-subfolders + Skip-already-recorded on. Not wired into `swift test` or `deploy.sh` — it's a manual/on-demand check, and `record-test` in particular is the best available regression check for the RecordingManager pipeline (spawn/write/stop), which has no automated unit-test coverage since it drives a real `curl` process.
+
+---
+
+### Testing a recording without live TV
+
+From CLAUDE.md: set `show_next` to `now + 30 s` and `show_end` to `now + 2 min` in the saved config JSON, then restart the app. The idle loop will pick it up and attempt to start `curl`. Check `show_fail_reason` in the config if it fails; enable verbose curl (Settings → Advanced) to see the raw HTTP exchange with the device.
+
+**Simpler alternative:** `tools/mock_scenario.py record-test` (see above) does this same schedule-and-verify against a real currently-airing guide entry, without hand-editing the config JSON, and self-cleans afterward.
+
+---
+
+### Checking web server logs
+
+```bash
+# Stream live (requires app to be running)
+log stream --level info --predicate 'subsystem == "com.hdhr.vcrplus"' | grep WebServer
+
+# Show last 10 minutes
+/usr/bin/log show --last 10m --info \
+  --predicate 'subsystem == "com.hdhr.vcrplus"' | grep -i webserver
+```
+
+Key log prefixes: `[WebServer] Listening`, `[WebServer] mDNS registered`, `[WebServer] buildHTML tuners`, `[WebServer] Rejected non-LAN`.
