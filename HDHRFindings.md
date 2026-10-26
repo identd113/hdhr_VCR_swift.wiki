@@ -1,5 +1,3 @@
-> Mirrored from [`docs/HDHRFindings.md`](https://github.com/identd113/hdhr_VCR_swift/blob/main/docs/HDHRFindings.md) in the main repo — that file is the source of truth; this page is regenerated from it, do not edit here directly.
-
 # HDHomeRun API Findings
 
 Research and live testing notes. Updated as new things are confirmed or disproved.
@@ -141,6 +139,86 @@ hdhr_VCR passes the user's `Default_transcode` config value directly. VLC handle
 
 Because the recorder writes the HTTP body verbatim (`curl -o`, no remux), the correct extension for **both** profiles is a TS one — the app uses `.ts` (`Show.outputPath`), matching the `video/mp2t` MIME the disk relay serves and the `.ts` convention used by Plex/Emby/Jellyfin/MythTV/TVHeadend. `.mkv`/`.mp4` would require an actual remux step the app doesn't do. Regression-locked by `TranscodeStreamFormatTests` (real PAT+PMT fixtures). *(History: before 2026-07 the app wrote `.m2ts` for `none` and `.mkv` for transcoded — both container mislabels; those extensions remain recognized by the recording-file scans for backward compatibility.)*
 
+### `/lineup.json` carries per-channel `VideoCodec`/`AudioCodec` — corrected 2026-09-02
+
+**Superseded finding, kept below for context — the "GuideNumber, GuideName, URL per channel, nothing else" summary-table entry was wrong.** Found the same way the `Transcode` cloud field above was found: by reading the old AppleScript app's (`identd113/hdhr_VCR`) git history. `VideoCodec`/`AudioCodec`-keyed `NEAT`-level logging existed there as of commit `bfc8a5d` (2025-03-24) — `if VideoCodec of item i of temp is not "MPEG2" then ... logger(... "NEAT" ...)`, reading straight off `hdhr_lineup`, which is the *raw, unmodified* `/lineup.json` response (`hdhr_api(...)` fetches it directly, no enrichment step). That logging was swept away as incidental cleanup in an unrelated `"SeriesScan fix"` commit (`b40e760`, 2025-06-19), not because the field stopped existing.
+
+Verified live 2026-09-02 against the same real EXTEND (105404BE, `curl http://10.0.2.101/lineup.json`):
+
+```json
+{"GuideNumber": "2.1", "GuideName": "TPT 2", "VideoCodec": "MPEG2", "AudioCodec": "AC3", "HD": 1, "URL": "http://10.0.2.101:5004/auto/v2.1"}
+```
+
+Both fields are present today, on every one of the device's 112 channels — `AudioCodec` was uniformly `"AC3"`, but `VideoCodec` was **`"H264"` on 15 channels** (channel 21's entire sub-multiplex — Newsmax, OAN, ZLiving, etc.), not `"MPEG2"`. So this isn't a theoretical edge case: some real, currently-airing channels genuinely broadcast H.264 natively rather than MPEG-2. `LineupEntry.VideoCodec`/`.AudioCodec` (`Models.swift`) now decode these; `VirtualTunerService`'s transcode-skip check (`docs/VirtualTunerService.md`'s "Already-modern-codec skip") reads `VideoCodec` as its fast, proactive first check, falling back to the on-disk PAT/PMT probe (`mpegTSVideoStreamType(inFileAt:)`, `CompatibilityHelpers.swift`) only when this field is absent (older firmware, or this app's own synthetic virtual-relay lineup entries, which don't set it).
+
+### Transcode capability: `Transcode` field exists, but only on a CGNAT-unsafe cloud endpoint (corrected 2026-08-27)
+
+**Superseded finding, kept below for context — the "no endpoint exists" conclusion was wrong.**
+It was reached by checking only local-device endpoints; a real field exists, but on a *cloud*
+endpoint that's unsafe to use (see below) and was never tried in the original investigation.
+Corrected here rather than deleted, per this repo's own docs-are-source-of-truth convention (stale
+entries get flagged and fixed, not silently dropped).
+
+**`GET https://ipv4-api.hdhomerun.com/discover`** — SiliconDust's cloud discovery API. No auth, no
+params — it identifies "your" device purely by the **public IPv4 address the request comes from**.
+Live-tested 2026-08-27 against a real EXTEND (HDTC-2US, DeviceID 105404BE):
+
+```json
+[{"DeviceID":"105404BE","LocalIP":"10.0.2.101","Transcode":1,"BaseURL":"http://10.0.2.101","DiscoverURL":"http://10.0.2.101/discover.json","LineupURL":"http://10.0.2.101/lineup.json"}]
+```
+
+A literal **`"Transcode": 1`** field, straight from SiliconDust's own cloud inventory of the
+device — not inferred from `ModelNumber`, not a curated UI list. Found by reading the old
+AppleScript app's (`identd113/hdhr_VCR`) git history: its `HDHRDeviceDiscovery` handler called this
+exact endpoint and read `Transcode of item i of hdhr_device_discovery` directly (commit `a152b54`,
+2024-09-07).
+
+**Do not use this endpoint — it's unsafe under CGNAT, not just occasionally unreliable.**
+Public-IP-keyed lookup with no auth means that under carrier-grade NAT (very common — many cable,
+DSL, and most cellular ISPs share one public IPv4 across many unrelated households), a call to this
+endpoint can return **a different household's device** as if it were yours, silently and with no
+way to detect the mismatch client-side. This is exactly why the AppleScript app dropped it: commit
+`0dd177d` (2025-12-08) silently replaced this call with local `http://hdhomerun.local/discover.json`
+and added the `ModelNumber` `"HDTC"`-prefix heuristic specifically to recover the `Transcode`
+signal the cloud endpoint used to provide, without going back through it. No commit message
+explains why, but the timing and same-purpose swap-in point squarely at this. The field is real,
+but the endpoint that carries it should be treated as **not usable for anything**, not just
+transcode capability — a wrong answer sourced from a stranger's device is worse than no answer.
+
+Only one real device available to test either way (an EXTEND, `Transcode: 1`) — the negative case
+(a non-transcoding device correctly reporting `Transcode: 0`) is unverified regardless.
+
+**Practical takeaway:** two safe signals available, in order of preference: (1) `ModelNumber`'s
+`"HDTC"` prefix from local `/discover.json` — a heuristic, but local/per-device with no shared-IP
+risk, live-confirmed to match on this device; (2) reactive `X-HDHomeRun-Error` detection after a
+recording attempt (what the app already surfaces via `hdhrErrorLabel`). The cloud `Transcode` field
+is deliberately excluded from this list — it exists, but is not safe to call.
+
+**Signal (1) is now implemented (2026-08-28):** `HDHRDevice.supportsTranscode` (`Models.swift`)
+is the `ModelNumber`-`"HDTC"`-prefix check described above, gating `AppState.startRecording` —
+a show's actual recording always forces `transcode=none` on a device this returns `false` for,
+regardless of what `show_transcode`/`Default_transcode` say, so an unsupported profile is never
+attempted (see CLAUDE.md's "Transcode capability gate" invariant). Both the native Add/Edit form
+(`ShowFormSection`, `docs/ShowFormSection.md`) and the web guide's Record modal
+(`docs/WebServer.md`'s "No-transcode warning") surface this proactively as a UI warning before the
+user ever hits signal (2) reactively. `hdhrErrorLabel` itself is unchanged — code 802 ("Unknown
+Transcode Profile") still isn't in its named-case switch, falling through to the generic `"Device
+error 802"` string — but that path should now be rare in practice rather than the primary defense.
+
+<details>
+<summary>Original (incorrect) 2026-08-09 finding, kept for context</summary>
+
+SiliconDust's official **HDHomeRun HTTP Development Guide** (`hdhomerun_http_development.pdf`, 20140407 — cited above as one of this file's primary sources) states plainly: `transcode=<profile>` is a **"PLUS models only"** feature — support is a hardware/model-tier fact, not something negotiated per-request. The doc defines only `heavy`, `mobile`, `internet720`, `internet480`, `internet360`, `internet240` as profiles (`none` isn't a formal profile — it's just omitting the parameter). Its only documented error responses for the streaming endpoint are bare HTTP status codes — `404 Not Found` (unknown channel), `503 Service Unavailable` (busy / tune timeout / unauthorized content-protected channel) — **no mention of the `X-HDHomeRun-Error` header or numeric codes like 802** ("Unknown Transcode Profile," see the table above); that mechanism is newer/undocumented in this primary source.
+
+**There is no endpoint that reports which transcode profiles a device supports.** Investigated live (2026-08-09) against a real EXTEND (HDTC-2US, DeviceID 105404BE, firmware 20260313):
+- `/transcode.html` is a real, human-facing config page (linked from the device's own root menu, not previously documented here) — but its `<select name="transcode">` dropdown is a **curated UI list, not a capability manifest**. This device's dropdown offered `none, heavy, mobile, internet540, internet480, internet360, internet240` — **no `internet720`**, and `internet540` isn't in the 2014 official doc at all (a firmware-added tier). Despite that, requesting `?transcode=internet720` directly against the streaming endpoint **worked fine** (1.08 MB streamed in 4s, same as `mobile`) — so the page's option list cannot be trusted to enumerate what actually works, only what the stock config UI happens to expose.
+- `/discover.json`, `/lineup.json`, and `/lineup_status.json` carry no transcode-capability field of any kind.
+- `?transcode=<any of the 4 app-offered profiles>` all returned `200 OK` immediately even before checking whether they'd actually work — a device rejecting an unsupported profile doesn't fail at the HTTP-status level, consistent with the 802-via-header behavior documented above, not the *statically-known* "PLUS models only" gate this doc describes.
+
+Practical takeaway at the time: the only two signals available were thought to be (1) a hardcoded PLUS-tier model list (not built) or (2) reactive `X-HDHomeRun-Error` detection. Both still valid as fallbacks — just not the only options, per above.
+
+</details>
+
 ---
 
 ## Duration Parameter
@@ -197,6 +275,12 @@ So raising `GuideHours` past ~28 in Settings changes the URL but yields the **sa
 
 **The data beyond ~29h does exist** — it's paginated. Moving `Start` forward to +28h returned programming out to ~53h ahead. To genuinely support a longer window, `GuideStore.load()` would need a pagination loop: fetch, take the max `EndTime`, refetch from there, and merge per-channel `Guide` arrays by `GuideNumber` until `GuideHours` is covered. **Not currently implemented** — `load()` makes a single call, so it is structurally capped at ~29h regardless of the `GuideHours` setting.
 
+**Forward `Start` limit found — pagination has a firm, low ceiling, not "however far you page," confirmed live 2026-09-13 on device 105404BE.** `Start` itself (independent of `Duration` — even `Duration=1` fails identically) is rejected with `400 Bad Request` once it's more than **exactly 48h ahead of real time** — measured precisely by binary search: `now+48.0h` → `200 OK`, `now+48.05h` → `400`. This mirrors the already-documented **backward** Start limit one section above almost exactly (~48h), suggesting one symmetric ±48h window the server enforces around real time, not a `Duration`-side restriction at all.
+
+Practical consequence for the pagination idea above: chaining `Start` forward doesn't compound indefinitely toward whatever `GuideHours` asks for — it plateaus. Walking `Start` through every value from the first call's own `Duration`-capped edge (~29-31h ahead) up through the 48h wall all returned the **same** `latest EndTime`, ~54.8h ahead of real time (measured directly, not inferred) — so the true forward ceiling reachable via *any* amount of pagination is **~55h (~2.3 days) total, not more**, no matter how many hops are chained. One extra hop past the single-call ~29h cap is genuinely available (worth ~25 more hours); a second or third hop buys nothing further and the next `Start` value simply 400s.
+
+This changes the pagination TODO's cost/benefit: it's a one-time ~25h extension (29h → ~55h), not a general mechanism for reaching an arbitrary `GuideHours` setting like 5 or 7 days. **Confirmed tier-gated, not a platform-wide constant**: `api.hdhomerun.com/api/account?DeviceAuth=<auth>` (see "Endpoints Not Yet Used" below) returned `{"AccountEmail": null, "AccountDeviceIDs": ["105404BE"]}` for this same device at the same test session — no SiliconDust account is linked, i.e. no DVR Service subscription. The ~2.3-day ceiling lining up with `xmltv`'s already-documented "2 days free / 14 days paid" split is very likely the same free-tier limit applied to `guide.php` too, not a `guide.php`-specific quirk. A paid DVR Service account would need to be tested to confirm it actually raises this ceiling (not done — no paid-tier device available).
+
 ### Cloud API — `https://api.hdhomerun.com/api/episodes` — confirmed 2026-06-11
 
 ```
@@ -215,6 +299,8 @@ https://api.hdhomerun.com/api/episodes?DeviceAuth=<auth>&SeriesID=<id>
 | `ProgramID` | ❌ absent | ✅ present — per-episode identity; cleanly distinguishes new episodes from repeats (same `ProgramID` appears once per repeat airing) |
 | Time window | ~29h, **includes** currently-airing | ~17 days, but **today's already-started airing can be missing** (one test showed earliest entry = tomorrow despite the series airing at fetch time; another included a −0.5h entry — near-edge behavior is unreliable) |
 | Optional fields | per existing `GuideEntry` optionals | `EpisodeNumber`/`EpisodeTitle`/`Synopsis` absent on generic placeholder listings (3/30 in test) — decode nil-safe |
+
+**`Start` param — tested 2026-08-10:** silently ignored, same as `xmltv`. `episodes?...&Start=<any epoch>` returns a byte-identical response to the call without it — no pagination/backdating control on this endpoint.
 
 **Usage guidance if ever adopted for series scheduling:** far-window only. Keep the guide scan authoritative for the next ~24h (reliable near edge + has `Filter` for Bonus Time); use episodes to pre-schedule beyond the guide horizon, then re-resolve against the real guide entry once the airing enters the ~29h window to pick up genre/Bonus Time. `ProgramID` would let Series shows skip repeat airings, which `SeriesID`+title matching cannot do. Being undocumented, guard with a fallback to the current guide-scan behavior if the endpoint 400s or changes shape.
 
@@ -241,11 +327,13 @@ The numeric ID length varies (6–8 digits in practice). The full `SeriesID` str
 
 **`Filter: []` is not usable** — infomercials carry an empty Filter array in `guide.php` JSON, identical to many legitimate no-genre entries (PBS documentaries, etc.). The XMLTV API uses a different field; the JSON API does not.
 
-**Detection strategy (two layers):**
+**Detection strategy (three layers, JSON source uses 1-2 / XMLTV source also gets 3):**
 
 1. **SeriesID blocklist** — `C459763EN3L6D` covers all generic "Paid Programming" slots (title + SeriesID are both `"Paid Programming"`). `C11809220ENAPZK` covers a second recurring generic slot. Both are hardcoded in `WebServer.swift` (`infSIDs`) and `AppState.swift` (`knownInfSIDs`).
 
 2. **Title == "Paid Programming" fallback** — catches any generic paid-programming slot that appears with a new or unknown SeriesID. Added alongside the blocklist check in both detection sites.
+
+3. **`<category>Shop`/`Shopping` (XMLTV only)** — implemented 2026-08-10 in `WebServer.swift`'s guide-grid `infDA` check (case-insensitive `Filter` scan). Unlike JSON's ambiguous empty `Filter:[]`, this is an explicit, reliable signal SiliconDust's own XMLTV categorization already provides — catches *new* infomercials automatically instead of waiting for a `[NowAiring]` sighting to get manually added to the blocklist. Only fires for XML-sourced entries (`guide.php` never populates this category); layers 1-2 remain the only detection for JSON-sourced entries.
 
 **Product-specific infomercials** (named shows that are actually paid content — e.g. "Under Eye Bags? SOLUTION!") have unique SeriesIDs and unique titles. They are invisible to both layers above and can only be caught by expanding the blocklist. The `[NowAiring]` log (idle loop, no-genre entries) is the right feed: check it after an overnight run to find new SeriesIDs. Known-infomercial entries are suppressed from that log to reduce noise.
 
@@ -255,8 +343,12 @@ The numeric ID length varies (6–8 digits in practice). The full `SeriesID` str
 GET https://api.hdhomerun.com/api/xmltv?DeviceAuth=<auth>
 ```
 
+**Format:** SiliconDust's response is the official [XMLTV format](https://wiki.xmltv.org/index.php/XMLTVFormat) (the same `<tv>`/`<channel>`/`<programme>` DTD used by XMLTV grabbers generally), not a bespoke schema — every element `XmltvParser.swift` reads (`<lcn>`, `<display-name>`, `<icon src>`, `<title>`/`<sub-title>`/`<desc>`, `<category>`, `<date>`, `<episode-num system=…>`, `<previously-shown/>`) is a standard DTD element. One vendor extension: `<series-id system="cseries">` is SiliconDust's own `system=` value, not part of the baseline spec's example systems (`onscreen`, `xmltv_ns`, `dd_progid`) — safe to keep relying on it, just don't expect other XMLTV sources to emit it.
+
 - **All query parameters are silently ignored** — exhaustively tested 2026-06-18: `Start`, `start`, `Duration`, `Days`, `days`, `Hours`, `Offset`, `Channel`, `SynopsisLength`, `V=2`, `Count`, `Category` all return byte-identical 3.9 MB responses. Server controls the window entirely; no backdating is possible via this endpoint.
-- **Lookback coverage is channel-dependent**, not a uniform window. 24/7 loop channels (e.g. local weather) may go back 6+ hours; typical programming channels often start within minutes of now. Do not assume the XMLTV window covers the guide's 1-hour `winStart` for all channels.
+- **Forward window measured live, 2026-08-10 (free tier, no DVR subscription): a hard, uniform ~48 hours.** Per-channel latest `EndTime` across 91 channels: min 48.10h, 25th/median/75th percentile *all exactly* 48.26h ahead of fetch time — a real server-side cutoff, not a soft/varying one. (A handful of channels showed up to 53.26h — one long-running program's `EndTime` spilling a few hours past the common wall, not deeper real coverage.) Confirms the "~2 days free" marketing claim is accurate and is the actual floor for this account, not just an approximation.
+  **Re-confirmed 2026-09-13, and now tied directly to `guide.php`'s own ceiling**: fetched live against the same device (105404BE, same free-tier `AccountEmail: null` account) — max `<programme stop>` across 4,776 entries was **1789470000** (~54.7h ahead of fetch time). That is the *exact same epoch* `guide.php`'s own pagination wall capped out at in the same session (see "Forward `Start` limit" finding above) — not just a similar number, the identical absolute timestamp. Strong evidence both endpoints are reading from one shared underlying guide-data horizon gated by the same free-tier limit, rather than two independently-implemented window mechanisms.
+- **"Lookback" isn't a window at all — it's just the currently-airing program's own StartTime.** Corrected 2026-08-10 (earlier wording implied a deliberate per-channel lookback setting; it isn't one). Same mechanism `guide.php` documents ("shows that were airing at that moment are included"): whatever program is airing *right now* on a channel is always present in the feed, so the earliest `<programme start>` on that channel is simply `now - (however long that program has been running)`. A channel mid-way through a 4-hour block shows a start ~2-4h back; a channel on a 30-min show shows a start within the last ~30min. Verified 2026-08-10: the 8 earliest entries across the whole feed (spanning 1.8h–2.8h back) were all live, in-progress long-form programs (4h local-origination/infomercial blocks, a movie, MMA event coverage) — none were short shows artificially extended. Confirmed all were `[AIRING NOW]` (start ≤ now ≤ stop), not stale/leftover entries. Do not assume the XMLTV window covers the guide's 1-hour `winStart` for all channels — a channel between programs (nothing long currently airing) may have no coverage before "now" at all.
 - **Alternative auth** (`Email=` + `DeviceIDs=`) not tested for time-window differences; unlikely to change server behavior.
 - gzip encoding handled automatically by URLSession
 - Response: standard XMLTV XML; free tier tested at 106 channels, 4,929 programmes, 3.7–3.9 MB
@@ -290,16 +382,208 @@ Not mapped: `<previously-shown/>`, `<language>`, `<episode-num system="xmltv_ns"
 
 | | JSON `guide.php` | XMLTV `api/xmltv` |
 |---|---|---|
-| Window control | ✅ `Start` + `Duration` params | ❌ server-fixed (~2 days free / 14 days paid) |
+| Window control | ✅ `Start` + `Duration` params (subject to the ~29h/call cap and ~55h backward limit above) | ❌ every param silently ignored, exhaustively — see "Backdating" below; server-fixed window (~2 days free / 14 days paid) |
 | `GuideHours` setting | ✅ honoured | ❌ ignored |
+| Past-hour backfill | ✅ `Start=now-3600` returns already-*ended* shows too — a complete timeline | ❌ never includes anything already ended, only the currently-airing entry (whatever it is) + future — live comparison found **110 already-ended entries across 103 channels** present in JSON, absent from XML |
 | Local device fallback | ✅ `/guide.json` when no DeviceAuth | ❌ cloud-only; per-device JSON fallback |
-| Paid programming | ❌ `Filter:[]` ambiguous | ✅ `<category>Shop</category>` explicit |
-| `SeriesID` | ✅ full `C{n}EN{s}` format | ✅ `<series-id system="cseries">` — identical, 100% coverage |
-| `Affiliate` | ✅ present | ✅ last `<display-name>` |
+| Genre/category vocabulary | ~9 blunt single tags (Drama/Comedy/News/**Sports**/Reality/Movie/Talk/Children); often empty `Filter:[]` | **59 distinct real categories** observed live (Action, Documentary, Crime drama, Public affairs, **Sport** (singular!), Shop, …), usually 1-3 per entry; live comparison found **528/575 matched entries had a differing Filter/category set — mostly because JSON had none at all where XML had real data**, not because the two disagreed |
+| Paid programming | ❌ `Filter:[]` ambiguous — needs a hardcoded SeriesID/title blocklist | ✅ `<category>Shop</category>`/`Shopping` explicit — used by `WebServer.swift`'s `isShopCategory` check (added 2026-08-10) as a 3rd detection layer, catches new infomercials automatically |
+| `SeriesID` | ✅ full `C{n}EN{s}` format | ✅ `<series-id system="cseries">` — identical format, 100% coverage |
+| `EpisodeNumber` | ✅ onscreen `"S01E13"` style | ✅ `<episode-num system="onscreen">` — same style/format, parity confirmed via real scheduled-show test 2026-08-10 |
+| `Affiliate` | ✅ present | ✅ last `<display-name>` — present in XML, **absent from JSON entirely** |
+| `episodes`/`up_next` `Start` param | ✅ `guide.php`'s own `Start` works; `up_next`'s `Start` also works going forward | ❌ `episodes`'s `Start` also silently ignored — same pattern as `xmltv` |
 
 **Implementation:** `XmltvParser.swift` (Foundation `XMLParser`, no extra dependencies); routed from `GuideStore.loadXMLTV(for:)` when `Guide_use_xml = true`. Devices without `DeviceAuth` always fall back to JSON even when the flag is on.
 
+### Consistency check vs `guide.php` — what breaks/is lost if `Guide_use_xml` becomes the default — 2026-08-10
+
+Requested audit: does the XMLTV path actually behave equivalently to the JSON `guide.php` path it's meant to substitute for? Compared both feeds live, same moment, matched entries by (channel, StartTime). Two real regressions found — both silent, not crashes:
+
+**1. Genre vocabulary mismatch broke Bonus Time auto-detection and genre coloring — fixed 2026-08-10.** `guide.php`'s `Filter` uses a single blunt tag, `"Sports"` (plural). XMLTV's `<category>` list is richer and uses `"Sport"` (singular) as the first/broad tag, e.g. `Filter=['Sport','Mixed martial arts']` vs JSON's `Filter=['Sports']` for the *same airing* (verified: Bellator MMA, World Poker Tour, Prairie Sportsman — all `"Sport"` in XML, `"Sports"` in JSON). `GuideEntry.firstGenre` picks the first non-"series" tag, so an XML-sourced sports entry's `firstGenre` was `"Sport"`, not `"Sports"`. Fixed at all four points:
+   - `AddShowView.swift:353` and `Models.swift`'s legacy-config decode fallback — `.contains("sports")` → `.contains("sport")` (a substring of both spellings).
+   - `Resources/guide.js:240` (`_isSports`, drives the Add/Edit modal's Bonus Time checkbox) — same substring narrowing.
+   - `Resources/guide.js`'s `gc()` now runs the genre through the already-existing `_ggAlias` map before the color lookup, instead of looking it up raw (that alias map already had `'sport':'sports'`, `'documentary':'doc'`, etc. — it just wasn't being consulted here).
+   - `Views/GuideViewHelpers.swift`'s `_genreColorMap`/`guideEntryColor` — added a matching `_genreAlias` map (mirrors `WebServer.swift`'s server-side `ggAlias`) plus the 16 category buckets (`crime`, `romance`, `thriller`, `action`, `mystery`, `doc`, `science`, `nature`, `history`, `music`, `food`, `travel`, `gameshow`, `home`, `health`, `faith`) that the web guide grid already recognized via `guide.css`'s `--gg-*` custom properties but the native app and `guide.js`'s `gc()` didn't — both previously only had ~8-9 categories and fell back to gray for anything else. `guide.js`'s `_gcDk`/`_gcLk` extended with the same 16, using `guide.css`'s literal HSL values so all three color surfaces (native SwiftUI, web JS popups/modals, web CSS grid) agree.
+   - Sample size that surfaced this: 575 entries matched by (channel, StartTime) across both feeds in one live comparison; 528 had a `Filter`/`category` set mismatch (most because JSON had no `Filter` at all where XML had rich categories — XML's coverage is *better*, just differently spelled).
+
+**2. XMLTV has no backfill for already-ended programs — degrades the web guide's past-hour display.** `guide.php` with `Start=now-3600` (see `guideURL(for:hours:)`) returns every entry with `EndTime > Start`, including short shows that already aired and ended within that hour — a complete timeline. XMLTV, per its own spec, only ever contains the *currently airing* entry per channel plus future — never something that already ended, no matter how recently. Live comparison, same moment: of 103 channels with a `guide.php` entry overlapping the past hour, **110 individual past-hour entries (already-ended shows) were completely absent from the XMLTV feed** — e.g. a channel's currently-airing show (started 25min ago) is present, but the show before it (ended 25min ago) is not, even though it's well within the ~1h window `WebServer.swift`'s `guideWindow(state:)` (`winStart = now - 3600`) wants to render. Practical effect: the just-past portion of the web guide grid would render `.g-gap` blocks instead of real programs for most channels, most of the time — not a crash, just a visibly emptier grid for the last ~30-60 minutes. Forward-looking data (now onward) is unaffected — XMLTV always includes whatever's airing *at fetch time* per channel, so `currentEpisode`/scheduling logic (which only cares about now-or-later) is fine.
+
+**Unaffected / already fine:**
+- Infomercial detection — the two feed-agnostic layers (SeriesID blocklist + Title=="Paid Programming" fallback) rely on `SeriesID`/`Title`, which are identical/100%-covered in both feeds; XML additionally gets a third layer (`<category>Shop`/`Shopping`) — see "Infomercial / paid programming detection" above.
+- `EpisodeNumber`/skip-already-recorded (`SxxExx` tag matching) — both feeds provide onscreen-style `"S01E13"` text in the same field.
+- Series/next-episode scheduling (`GuideStore.nextEpisode`/`currentEpisode`) — no dependency on past-hour data, only now-or-future.
+- `GuideHours` setting and local-device (no-`DeviceAuth`) fallback — both already correctly handled by existing fallback logic in `GuideStore.load(for:hours:useXML:)`; not a new risk, just a known limitation already in the table above.
+
+**Bottom line:** `Guide_use_xml` is fine as an opt-in for its intended purpose (extending the *forward* window past `guide.php`'s ~29h cap on paid-tier accounts). Genre vocabulary (#1) is fixed as of 2026-08-10, so that's no longer a blocker to wider use. The past-hour web-guide gap (#2) is still open and would need an explicit product decision before `Guide_use_xml` could safely become a default (accept the gap, or keep `guide.php` for the display window even when XML is used for scheduling) — nothing changed there.
+
+**End-to-end verification with `Guide_use_xml = true` live — 2026-08-10.** Flipped the flag on the real running app (`loadXMLTV()` confirmed in the log: 94 channels, 4,924 entries) and drove the actual production code paths, not just curl:
+- Full `swift test` (157 tests/27 suites) + `RUN_WINDOW_NAV_TESTS=1 swift test --filter WindowNavigationTests` (5 real Accessibility-driven native-window tests) — all passed against the XML-backed live app.
+- Web guide manual sweep: genre filter dropdown correctly showed all 59 real XML categories (vs. `guide.php`'s ~9); `filterGenre()` dim counts matched exactly; entries with an empty genre string didn't crash; `/api/airings/{seriesId}` and `/vertical` both returned correct real data; zero console errors.
+- **Scheduled one show of each type** (Single, DateTime, SeriesID(Channel), SeriesID(All), plus a dedicated Sports-genre Single) through the real `doRecord()`/`confirmRecord()` → `/api/record` path against live XML entries, then read the persisted records straight from the config file. Every type produced the correct `show_is_series`/`show_use_seriesid`/`show_use_seriesid_all`/`show_air_date` combination, `show_genre` carried the raw XML vocabulary through uncorrupted (`News`, `Children`, `Action`, `Sport`), and the Sports entry persisted `show_bonus_time: true` — confirming the genre-vocabulary fix holds all the way to disk, not just in the DOM. All 5 test shows deleted afterward via `/api/delete` and confirmed gone by exact `show_id`.
+- No errors, crashes, or XML-specific breakage found anywhere in this pass.
+
+### Backdating `xmltv`/`episodes`/`up_next` — exhausted, confirmed dead end 2026-08-10
+
+Multiple live rounds against the real device (105404BE, fresh `DeviceAuth` pulled from `/discover.json` each time) plus external research, all converging on the same answer: **there is no way to make these three endpoints return older-than-current data.** Full trail, so this doesn't get re-litigated:
+
+- **Parameter sweep** — every plausible param name tried against `xmltv`, one at a time, all byte-identical to the no-param baseline: `Start`, `start`, `Duration`, `Days`, `days`, `Hours`, `Offset`, `Channel`, `SynopsisLength`, `V=2`, `Count`, `Category`, `Date`, `d`, `Time`, `t`, `From`, `Since`, `TZ`, `Window`, `History`, `Lookback`, `Past`, `backfill`, `startTime`, `start_time`, `WindowStart`, `Age`, `MaxAge`. Tried as positive epoch, epoch 3 days back, and negative-delta epoch (`-259200`) — no format changed the outcome. `episodes` ignores `Start` the same way (see above).
+- **`guide.php` used as a control** — same backdated epoch values that `xmltv` silently swallows correctly return `400 Bad Request` on `guide.php` (its real ~55h backward limit), proving the params were reaching the server and being parsed at all — `xmltv`/`episodes` genuinely discard them rather than something swallowing the query string in transit.
+- **HTTP-level spoofing** — forged `Date:` request header (RFC 7231 defines `Date` as a *response* header; servers aren't obligated to honor a client-supplied one, and this one doesn't) and `curl -z`/`If-Modified-Since` (no `304`, ever) — both no-ops.
+- **Cache-bypass proof** — response headers show `xmltv` sits behind an nginx cache (`Age`, `Cache-Control: max-age=86400, max-age=1800`, short/inconsistent TTL suggesting multiple edge nodes). Appending never-before-seen bogus query params (`totally_bogus_param_xyz=...`) forced genuine cache misses (`Age: 0` — confirmed fresh origin compute), and the origin *still* returned identical content. Rules out "the CDN is hiding real per-request behavior" — the origin itself ignores these params.
+- **Alt hosts/paths/UAs** — `my.hdhomerun.com/api/xmltv` → `403`. `/api/xmltv/v2` and `/api/xmltv.php` both resolve (`200`) but return byte-identical content to the canonical path — aliases, not different implementations. Spoofed `User-Agent` (`Channels DVR`, `TVHeadend/4.3`, `Plex Media Server`, `SiliconDust-DVR/2.0`, etc.) made no difference.
+- **`up_next?V=2` correction** — `docs/HDHRFindings.md` previously claimed a past `Start` returns `500` (see the "Endpoints Not Yet Used" table above). Retested 2026-08-10: it now returns `200` with body `null`, not `500`. Behavior changed since the original finding, or the original finding was wrong — either way, it's still functionally forward-only (no usable past data), just via `null` rather than an error status.
+- **Format verification — retried everything with a positive control, 2026-08-10:** every "ignored" result above used a plain epoch-seconds integer for date-shaped params. To rule out "wrong format" as the reason nothing worked, retried every date/time param name (`Start`, `Date`, `Time`, `Since`, `From`) against `xmltv` in **five** formats — epoch-seconds, epoch-**milliseconds**, the XMLTV body's own native datetime string (`"yyyyMMddHHmmss +0000"`, i.e. the same encoding `<programme start>` uses), ISO 8601 date (`YYYY-MM-DD`), and ISO 8601 datetime (`YYYY-MM-DDTHH:MM:SSZ`) — 25 combinations, all byte-identical to baseline. Also retried the count/window-style names (`Days`, `History`, `Lookback`, `Window`, `MaxAge`) as small positive day/hour counts (`3`, `72`) instead of the earlier arbitrary values, and `TZ` as both a UTC offset (`-0500`) and an IANA zone name (`America/Chicago`) — still no change. `episodes?...&Start=` retried in all three date formats too — still ignored.
+  **The crucial positive control: `up_next?V=2&Start=<epoch-seconds>` genuinely works going *forward*** — `Start=now` returns slot key `1786393800`, `Start=now+6h` returns a different slot key `1786415400` with different content. This proves epoch-seconds is unambiguously the *correct* format for a `Start` param on SiliconDust's own guide APIs (same encoding `guide.php` uses) — so `up_next`'s `null` response for a past `Start`, and `xmltv`/`episodes` ignoring `Start` entirely regardless of format, are confirmed to be real server behavior, not us feeding it a format it doesn't recognize.
+- **External research** — SiliconDust's own wiki/forum, five third-party open-source consumers (`HdHomeRunEpgXml`, `HDHomeRunXmlAPI`, `HDHomeRun2XMLTV`, `HDHomeRunEPG-to-XmlTv`, the Jellyfin `hdhomerun-jellyfin-guide` plugin), and the official `XMLTV/xmltv` reference toolset (no HDHomeRun grabber exists there at all) — none document or implement any backdating trick. The only "extend the window" technique anyone uses is **forward** pagination on `guide.php` via `Start`+`Channel`+`SynopsisLength` in a loop (same idea already listed as an unimplemented candidate above) — nobody, anywhere, fetches the past through these endpoints.
+
+**Conclusion:** this is a hard server-side limitation, not a gap in how we're calling it. If historical guide data is ever needed, the only viable approach is **local archiving** — have `GuideStore` persist its own periodic `guide.php`/`xmltv` pulls over time — not a request parameter, since none exists.
+
+### Backdating retest — five new angles, all dead ends, 2026-08-26
+
+Re-opened specifically to try angles the 2026-08-10 sweep above didn't cover — not a re-run of the
+same param-name sweep. Same device (105404BE), fresh `DeviceAuth` pulled live from `/discover.json`.
+Result is unchanged: **still no way to backdate `xmltv`.**
+
+1. **TCN content negotiation** — `xmltv`'s response headers include `TCN: choice` (Apache
+   Transparent Content Negotiation is active on the resource). Sent `Negotiate: vlist` to list
+   variants: server returned `HTTP 300` with exactly one variant —
+   `Alternates: {"xmltv.php" 1 {type application/x-httpd-cgi}}`. Confirms `xmltv` is a plain
+   Apache CGI script (`xmltv.php`) behind nginx caching, not a parameterized API with hidden
+   alternate-window resources. `HEAD`/`OPTIONS` both echo the same single-variant headers. Dead end.
+2. **`guide.php` output-format switch** — since `guide.php` already has *real* `Start`-based
+   backdating, tested whether it has an undocumented flag to emit XMLTV-shaped/richer output while
+   keeping that real `Start` support: `Format=xmltv`, `Format=xml`, `Output=xml`, `Output=xmltv`,
+   `Type=xmltv`, `V=xmltv`, `V=2`, and an `Accept: application/xml` request header. Every one
+   returned `HTTP 200` with a byte-identical response to the plain call (same `Start`/`Duration`,
+   no extra param) — `Content-Type` stayed `application/json` regardless of the `Accept` header.
+   No format switch exists; `guide.php` unconditionally emits JSON. Dead end.
+3. **POST instead of GET** — `xmltv` requires `DeviceAuth` in the query string specifically; a
+   `POST` with `DeviceAuth` only in a form-encoded or JSON body (not the query string) returns
+   `403 Forbidden`. A `POST` with `DeviceAuth` in the query string *and* backdate params
+   (`Start`/`Duration`) in a JSON body returns `200` with a response byte-identical to the GET
+   baseline (`3966236` bytes) — the body is silently ignored entirely; behaves exactly like GET.
+   Dead end.
+4. **Custom request headers** — tried `X-HDHomeRun-DeviceAuth`, `X-HDHomeRun-Start`,
+   `X-HDHomeRun-Window` (modeled on the `X-HDHomeRun-Resource`/`X-HDHomeRun-Error` response headers
+   documented elsewhere in this doc), `X-Requested-With`, `X-Forwarded-For` — every one returned a
+   byte-identical `3966236`-byte response to baseline. (`Range: bytes=0-1000` correctly returned a
+   `1001`-byte partial response — confirms `Accept-Ranges: bytes` isn't a lie, but a byte range of
+   the same fixed document isn't a different window.) Dead end.
+5. **Alternative auth (`Email=` + `DeviceIDs=`)** — flagged as untested in the 2026-08-10 sweep.
+   Discovered a real, previously-undocumented endpoint while probing this:
+   **`GET https://api.hdhomerun.com/api/account?DeviceAuth=<auth>`** → `HTTP 200`,
+   `{"AccountEmail": null, "AccountDeviceIDs": ["105404BE"]}` (403 without `DeviceAuth`). This
+   device's `AccountEmail` is `null` — **it isn't linked to any SiliconDust account**, which is
+   exactly what "free tier, no DVR subscription" means in practice: there's no account email to
+   pair with `Email=`+`DeviceIDs=` auth at all for this device, so the alt-auth path can't be
+   positively exercised here. `Email=test@example.com&DeviceIDs=105404BE` (an unlinked/bogus email)
+   returns `403 Forbidden`, as expected for an email with no relationship to the device — this
+   doesn't confirm or rule out whether alt-auth would behave differently on a *linked* account, only
+   that it can't be tested without one. Genuinely inconclusive, not a dead end — revisit if this
+   device (or another) is ever linked to an account, ideally one with an active DVR subscription so
+   the tier-difference question from 2026-08-10 could also finally be tested instead of assumed.
+
+**Conclusion unchanged:** `xmltv`'s server-side window (no backdating, ~48h forward on this
+account) is fixed by the origin regardless of transport (GET/POST), headers, content negotiation,
+or `guide.php`-style format params. The only unresolved thread is account-linked alt-auth,
+which needs credentials this device doesn't have — not something further guessing can resolve.
+
 ---
+
+## Broader Endpoint Sweep — Local Device + Cloud — 2026-08-26
+
+Systematic sweep for anything not already covered above. Same device (105404BE, HDTC-2US EXTEND,
+LocalIP `10.0.2.101`), fresh `DeviceAuth`. Recorded here so a future session doesn't re-guess the
+same dead names.
+
+**Local device — new finds:**
+
+- **`/log.html` — real, previously undocumented.** A plain-text system log (wrapped in HTML
+  `<pre>`) with device-level tuning/streaming history: `Tuner: tuner0 tuning <ch> (<modulation>)`,
+  `streaming http to <ip>:<port>`, and the stream-end *reason* — `requested time reached` (a
+  `?duration=` cutoff) vs `remote closed` (client disconnected) vs others. This is a genuine gap in
+  what the app currently has visibility into: `RecordingManager` knows *its own* curl process
+  exited, but not why the *device* thinks the stream ended, from the device's own perspective. Could
+  help diagnose recordings that end early for a reason the app-side curl log doesn't capture. Found
+  via the root page (`/`)'s own nav links, linked from `/system.html`.
+- **`/system.html`, `/tuners.html`, `/lineup.html`** — human-facing config pages (same family as
+  the already-documented `/transcode.html`), reachable from `/`'s own nav. `/tuners.html` supports
+  `?page=tuner0`/`?page=tuner1` for per-tuner detail. No JSON/data payloads beyond what
+  `/status.json`, `/lineup.json`, `/tunerN/vstatus` already give — HTML only, not useful as an API
+  source, but `/log.html` (linked from `/system.html`) was worth the click.
+- **`/tunerN/vstatus` confirmed `404` on this EXTEND** — matches the existing code comment at
+  `AppState.swift:3663` ("including EXTEND (which returns 404 for /tunerN/vstatus)"), not previously
+  called out in this doc's own `/tunerN/vstatus` table row. `/tuner0/status` and `/tuner0/debug`
+  (guessed alternate paths) are also both `404` — `vstatus` really is the only per-tuner status path
+  this model exposes, and it isn't implemented on EXTEND at all.
+- Everything else guessed (`/channel_map.json`, `/device.xml`, `/description.xml`,
+  `/hdhomerun.xml`, `/recordings.json`, `/storage.json`, `/settings.json`, `/variables.html`,
+  `/update.html`, `/diagnostics.html`) — clean `404`, don't exist on this model/firmware.
+
+**Cloud (`api.hdhomerun.com`) — new finds:**
+
+- **`api/lineup` (and `api/lineup.php`) — routed but hard-blocked, `403` unconditionally.** Unlike
+  every guessed-nonexistent path below (plain `404`), this one is different: `403 Forbidden` with
+  or without `DeviceAuth`, with or without extra params (`DeviceID=`, trailing slash) — identical
+  13-byte plain-text body every time. A `404`-vs-`403` distinction like this means the path is
+  real/routed at the reverse-proxy level but deliberately walled off (likely reserved/internal —
+  the real lineup API is the per-device local `/lineup.json`, not a cloud equivalent). Not usable,
+  but worth recording so the distinct `403` doesn't get mistaken for "almost working" in a future
+  session.
+- **`my.hdhomerun.com/api/devices` — also routed, also `403`.** Same signature as `api/lineup`
+  above; `my.hdhomerun.com/` itself responds `308` (redirect). This domain is the account web
+  portal — its API surface (if any) almost certainly needs a logged-in session cookie, not
+  `DeviceAuth`, so `DeviceAuth` alone can't get further here.
+- **`www.silicondust.com/ext/hdhomerun/instructions?DeviceID=<id>`** (the link the local device's
+  own root page points to for "get help") — `302` redirect to a human support page. Not an API.
+- Everything else guessed — `api/discover`, `api/devices`, `api/recordings`, `api/deviceauth`,
+  `api/channels.php`, `api/version`, `api/relay`, `api/remote`, `api/watch`, `api/livetv`,
+  `api/storage`, `api/heartbeat`, `api/ping`, `api/whoami`, `api/genres`, `api/categories`,
+  `api/teams`, `api/networks`, `api/affiliates`, `api/posters`, plus (from the prior sweep)
+  `api/dvr`, `api/account` (subscription-style names already covered — `api/account` itself is real,
+  see the Backdating retest section above), `api/subscription`, `api/entitlement`, `api/settings`,
+  `api/preferences`, `api/recordingrules`, `api/epg`, `api/channels` — all clean `404`, genuinely
+  don't exist.
+
+---
+
+## mDNS discovery yields a hostname — prefer the IP (2026-10-03)
+
+`HDHRManager.mDNSDiscover` fetches `http://hdhomerun.local/discover.json`. A device asked by hostname answers with a hostname `BaseURL` (`http://hdhr-105404be.local`), so `LocalIP`, `lineup.json` and every stream URL inherited `hdhr-105404be.local` whenever mDNS answered before UDP in the discovery merge. On the laptop `getaddrinfo` takes **5.0s** for that name with the default (IPv4+IPv6) family, and **0.00s** IPv4-only. VLC stalled 5s on `resolving hdhr-105404be.local ...` before every live-TV start (curl recordings presumably paid the same). Fix: `HDHRManager.mergeDevice` prefers a numeric IPv4 `LocalIP`/`BaseURL` from any source; `resolvingHostnameToIPv4` resolves an mDNS-only device once, IPv4-only; and `AppState.probeForNewDevices` never replaces a numeric `LocalIP` with a hostname.
+
+## Device Emulation Ground Truth — live-captured 2026-10-03
+
+Captured against the real EXTEND (`105404BE`, `HDTC-2US`, firmware `hdhomeruntc_atsc` `20260313`, 10.0.2.101) while trying to make the Recording FEED pass real third-party clients. That mode was removed the same day; see `docs/VirtualTunerService.md`'s "Third-party HDHomeRun clients". `tools/mock_tuner.py` reproduces everything below.
+
+**HTTP (port 80)**
+- Every response: `Server: HDHomeRun/1.0`, `Connection: close` (no keep-alive). JSON: `Content-Type: application/json; charset="utf-8"`, `Cache-Control: no-cache`, `Access-Control-Allow-Origin: *`.
+- `/discover.json` key order: `FriendlyName, ModelNumber, FirmwareName, FirmwareVersion, DeviceID, DeviceAuth, BaseURL, LineupURL, TunerCount`. **No `LocalIP`.** `BaseURL` has no port (`http://10.0.2.101`). Slashes are *not* escaped.
+- `/lineup.json` entry order: `GuideNumber, GuideName, VideoCodec, AudioCodec, HD, Favorite, URL`. `HD` and `Favorite` appear only when 1. `URL` is `http://<ip>:5004/auto/v<ch>`, no query. `?show=found` returns the same list (it would include disabled channels with `"Enabled":0`).
+- `/lineup.xml` (`text/xml; charset="utf-8"`): `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`, then `<Lineup>`, one `<Program>` per line with the same fields, then `</Lineup>`.
+- `/lineup.m3u` (`text/plain`): `#EXTM3U`, then per channel `#EXTINF:-1 channel-id="2.1" channel-number="2.1" tvg-name="TPT 2",2.1 TPT 2` followed by the URL.
+- `/lineup_status.json` (idle): `{"ScanInProgress":0,"ScanPossible":1,"Source":"Antenna","SourceList":["Antenna","Cable"]}`. A client scan is `POST /lineup.post?scan=start&source=Antenna`. While scanning, a real device reports `{"ScanInProgress":1,"Progress":N,"Found":M}`. `POST /lineup.post` with no arguments returns `400`.
+- `/status.json`: one row per tuner, `{"Resource":"tuner0","VctNumber":"4.1","VctName":"WCCO-DT","Frequency":581000000,"SignalStrengthPercent":96,"SignalQualityPercent":90,"SymbolQualityPercent":100,"TargetIP":"10.0.2.100","NetworkRate":6797760}`. An idle tuner is just `{"Resource":"tuner1"}`.
+- `/guide.json` returns `404`. Unknown paths return `404` with `text/html; charset="utf-8"`. `/`, `/tuners.html` and `/system.html` serve HTML.
+- **Port 443 is closed** (connection refused).
+
+**Streams (port 5004)**
+- `200` header: `Server: HDHomeRun/1.0`, `Connection: close`, `Content-Type: video/mpeg`, `Cache-Control: no-cache`, `Access-Control-Allow-Origin: *`, `transferMode.dlna.org: Streaming`. No `Content-Length`.
+- Unknown channel: `404`, `Content-Length: 0`, `X-HDHomeRun-Error: 801 Unknown Channel`.
+
+**UDP discovery (65001)**
+- **Request packet this app sends** (`HDHRManager.udpDiscoverSync`), 14 bytes, all multi-byte header fields big-endian: `00 02` (type `0x0002` = DISCOVER_REQUEST) · `00 06` (payload length = 6) · `01 04 FF FF FF FF` (one TLV: tag `0x01` DeviceType, len 4, value `FFFFFFFF` = wildcard, matches any device type) · 4-byte CRC-32 **little-endian** over the preceding 10 bytes (type + length + payload; standard reflected CRC-32, init and final XOR `0xFFFFFFFF`, `CompatibilityHelpers.crc32`). It sends no DeviceID tag. Destination UDP port 65001: each active interface's subnet-directed broadcast first (`10.0.3.255`-style), then `255.255.255.255` as a best-effort extra (the global one can hit a dead reject route and fail with errno 65; only directed-broadcast failures are logged). Collects replies for up to 10 s total, each `recvfrom` timing out after 2 s of silence; skipped on tunnel interfaces (no broadcast).
+- **Reply parsing**: accepts only datagrams > 8 bytes starting `00 03`; the CRC is **not verified**. Reads TLVs inside `min(4 + payloadLen, bytesReceived)`: `0x02` DeviceID (4 bytes big-endian -> `%08X`), `0x2B` DeviceAuth (NUL-terminated string), `0x2A` BaseURL (only its port is trusted; the host is replaced by the packet's source IP). A reply without a DeviceID TLV is dropped; one reply per source IP.
+- Reply TLV order: `DeviceType(0x01)=1, DeviceID(0x02), DeviceAuth(0x2B), BaseURL(0x2A)="http://<ip>:80"` (explicit `:80`, unlike the JSON form), `TunerCount(0x10), LineupURL(0x27)="http://<ip>:80/lineup.json"`.
+- **It replies to every request**, including a "storage" (type 5) request, a request for a foreign DeviceID, and one with a bad CRC. When the request's filter doesn't match the device (storage type or foreign ID), it inserts a `0x2D` TLV listing its own types (`00000001`) right after DeviceType.
+- Client request shapes seen: the HDHomeRun iOS app sends **only** `0x2D` (multi-type: `00000001 00000005`, tuner + storage) to `255.255.255.255`. Channels iOS sends `DeviceType=1, DeviceID=FFFFFFFF` to the subnet broadcast. Neither uses TCP 65001, SSDP or other protocols for discovery. Channels also browses mDNS `_channels_dvr._tcp` / `_channels_app._tcp`, which is for its own DVR server, not tuners.
+
+**DeviceAuth**
+- It rotates every few minutes: four different values seen over about 40 minutes. Older values stay valid for a while (`guide.php` and `api/account` → 200).
+- The cloud maps any current key to its device: `GET https://ipv4-api.hdhomerun.com/discover?DeviceAuth=<key>` (`api.hdhomerun.com` 301-redirects there) returns `[{"DeviceID":"105404BE","LocalIP":"10.0.2.101","Transcode":1,"BaseURL":…,"DiscoverURL":…,"LineupURL":…}]`. **This is why a relay that borrows the key under another DeviceID fails the HDHomeRun app's guide check ("No guide access").** Also note `Transcode:1`, the real per-device transcode capability flag (see "Transcode capability" above).
+
+**Client behavior, from captures**
+- **Channels (iOS):** tries `https://<ip>:443` (no SNI, ALPN `h2,http/1.1`) right after each UDP reply, then sends **all HTTP to `<ip>:80`, ignoring `BaseURL`'s port**. Its sequence is `/lineup_status.json` → `POST /lineup.post?scan=start&source=Antenna` → progress polls. Against a device whose DeviceAuth belongs to another DeviceID, it stops there and never requests `/lineup.json`.
+- **HDHomeRun app (iOS):** honors `BaseURL`. It reads `/discover.json`, then `/lineup.json?show=found`, then gets its guide from the cloud using DeviceAuth (refused with "No guide access" if the key belongs to another DeviceID). It also tries 443 first.
 
 ## Known Open Source Implementations (for reference)
 
@@ -317,21 +601,43 @@ Primary documentation sources: `info.hdhomerun.com/info/http_api`, `info.hdhomer
 | Endpoint | Purpose |
 |---|---|
 | `/discover.json` | Device info: DeviceID, LocalIP, TunerCount, DeviceAuth |
-| `/lineup.json` | Channel lineup: GuideNumber, GuideName, URL per channel |
-| `/status.json` | Active tuner occupancy: Resource, VctNumber, TargetIP |
-| `/tunerN/vstatus` | Per-tuner signal: ss, snq, lock, bps (key-value text) |
+| `/lineup.json` | Channel lineup: GuideNumber, GuideName, URL, VideoCodec, AudioCodec, HD, Favorite per channel |
+| `/status.json` | Active tuner occupancy: Resource, VctNumber, TargetIP, SignalQualityPercent (0-100 snq; omitted when not locked — already used live by `AppState.startSignalScan`/`fetchDeviceStatusUncached`'s passive signal collection, and by the virtual-tuner relay's own `/status.json` as of 2026-09-04, see `docs/VirtualTunerService.md`'s "Estimated signal for FEED consumers") |
+| `/tunerN/vstatus` | Per-tuner signal: ss, snq, lock, bps (key-value text). Not implemented on EXTEND — `404` (confirmed 2026-08-26; already handled in `AppState.swift`). |
 | `/lineup.post?favorite=±N` | Mark/unmark channel favorite |
 | `api.hdhomerun.com/api/guide.php` | Cloud guide data (DeviceAuth gated); optional `Start=<epoch>` shifts window start; `Duration` in hours from Start (capped ~29h per call) |
 | `api.hdhomerun.com/api/xmltv` | Cloud guide as XMLTV XML (DeviceAuth gated); no Start/Duration — server controls the window; enabled by `Guide_use_xml = true` |
+
+## Over-the-Air Capture and Live Streaming (live-tested 2026-10-20 on an EXTEND `HDTC-2US`)
+
+Full research, band sweep and decoder results: [`overtime/README.md`](../overtime/README.md). App use: [`OTAGuide.md`](OTAGuide.md), [`WebStreaming.md`](WebStreaming.md) "Live TV". What the device itself was seen to do:
+
+| Finding | Detail |
+|---|---|
+| Raw frequency tuning works | `http://<ip>:5004/tunerN/ch<Hz>` tunes a frequency directly (581 and 587 MHz tried on the idle tuner while the other recorded). `tunerN` must name a tuner; the scanner takes idle ones only. |
+| One tuner delivers the whole multiplex | One 6 MHz RF channel arrives as a single transport stream of about 19.4 Mb/s carrying every sub-channel (7–16 programs seen). Roughly 8.7 GB an hour if spooled. |
+| A single program by frequency | `/auto/ch<Hz>-<program>` tunes one program of a multiplex. This is how air-only channels (not in `lineup.json`) are tuned for live TV and the developer-only air lineup. |
+| The lineup hides nothing | `lineup.json` and `lineup.json?show=found` both listed 112 channels, none flagged audio-only. Air scanning found 19 services (RF 19, a low-power multiplex) the tuner's own lineup lacks, and some lineup channels the air did not carry. |
+| PSIP is in the raw stream | MGT, TVCT and STT repeat on PID `0x1FFB` (40 MGT, 15 TVCT, 6 STT in 6 s). EIT/ETT sit on PIDs the MGT names and repeat slowly: allow a minute or two per multiplex for a deep guide (about 3 days ahead for some stations, a median of 22 hours across the sample). |
+| Stations that cannot be read | All-null stream (off air); real video/audio with no PSIP (tunable only by program number); EIT PIDs announced but never sent; no EIT announced at all (names but no guide). Program numbers on some multiplexes are the tuner's own (1001…), not the station's. |
+| A busy tuner answers `503` | Requesting a tuner another client holds returns `503` ("tuner in use"). The scanner treats it as "busy", retries once, then skips the channel as `tuner in use`, never as "no signal" (so a busy tuner can never delete a saved station). |
+| Signal check by size | A tuned channel with almost no bytes in the first seconds has no signal; the scanner gives up at about 100 KB in 3 s. |
+| The air guide lacks the cloud guide's extras | No SeriesID, genre tags, episode titles/numbers or images; it adds ratings. |
+| One program split from a multiplex is playable | A pure-Python PAT/PMT filter split a 25 s capture into standalone single-program streams that ffprobe/ffmpeg read (parked idea, `overtime/README.md` "Parked"). |
 
 ## Endpoints Not Yet Used (candidates)
 
 | Endpoint | Why it could help |
 |---|---|
 | `/lineup_status.json` | Reports `ScanInProgress`, `ScanPossible`, `Source`. Would let the app distinguish "device is mid-rescan" from "guide/lineup fetch failed" — currently an empty lineup just logs a generic warning (`GuideStore.swift`). |
-| `guide.php` `Start` chaining | Pagination to fetch beyond the ~29h single-call cap (see Guide API section). Only needed if GuideHours > ~28 is ever required. |
+| `/log.html` | Discovered 2026-08-26 (see "Broader Endpoint Sweep" above). Plain-text device-side tuning/streaming log, including the *device's own* reason a stream ended (`requested time reached` vs `remote closed`) — something `RecordingManager`'s own curl-exit tracking can't see. Would need scrape-and-diff (no JSON form), so only worth it if app-side recording-failure diagnosis genuinely needs the device's perspective on why a stream dropped. |
+| `api.hdhomerun.com/api/account?DeviceAuth=<auth>` | Undocumented, discovered 2026-08-26 while probing alt-auth for the XMLTV backdating question (see "Backdating retest" above). Returns `{"AccountEmail": <string or null>, "AccountDeviceIDs": [...]}` — `403` without `DeviceAuth`. A non-`null` `AccountEmail` is a real, live way to tell whether a device is linked to a SiliconDust account (and by extension, whether a DVR subscription is even possible) instead of assuming "free tier" — useful context for any future Settings/About surface, or for finally testing whether a paid DVR subscription changes `xmltv`'s window. |
+| `guide.php` `Start` chaining | Pagination to fetch beyond the ~29h single-call cap — confirmed live 2026-09-13 to plateau hard at ~55h total (a firm `Start` ceiling exactly 48h ahead of real time, likely this account's free-tier limit — see Guide API section's "Forward `Start` limit" finding), not a general mechanism for reaching an arbitrary `GuideHours`. Worth one extra ~25h hop; not worth more than that on this account tier. |
 | `api.hdhomerun.com/api/episodes` | Full ~17-day airing schedule for one SeriesID — proper fix for series scheduling beyond the guide window, plus `ProgramID` for repeat-skipping (see Guide API section for field differences and caveats). |
 | `api.hdhomerun.com/api/episodes?V=2` | V=2 changes response shape: top-level object with `Series`, `RecordingRules`, `Channels`, `Teams`, `Episodes`. Adds `ProgramID`, `First` flag (new episode vs repeat), and team names for sports. `First` flag enables repeat-skipping without comparing titles. |
 | `api.hdhomerun.com/api/search?Search=<words>` | Full-text search across title/episode/synopsis. First numeric word filters to that channel. Max 100 results. Returns SeriesID, Title, ImageURL, PosterURL, RecordingRule. Could power Add Show wizard search. |
 | `api.hdhomerun.com/api/suggest?Category=<series\|movie\|sport\|news>` | Pre-sorted recommendations by category. Returns SeriesID, Title, ImageURL, PosterURL, RecordingRule. Display order — do not re-sort. |
-| `api.hdhomerun.com/api/up_next?V=2&Start=&Count=` | Airings grouped into 30-min timeslots (keys = epoch of each slot). `Count` = number of slots (default 8, max 48). Forward-only — `Start` in the past returns 500. `V=2` returns slot keys as epoch strings. Suitable for "what's on now/next" view. |
+| `api.hdhomerun.com/api/up_next?V=2&Start=&Count=` | Airings grouped into 30-min timeslots (keys = epoch of each slot). `Count` = number of slots (default 8, max 48). `V=2` returns slot keys as epoch strings. Suitable for "what's on now/next" view. **`Start` in the past — retested 2026-08-10: returns `200` with body `null`, not the `500` previously recorded here; behavior has changed (or the original finding was wrong) — treat as forward-only in practice regardless.** |
+
+## Tuner types tested (2026-10-24)
+Everything above was measured on an ATSC (US) HDHomeRun EXTEND (`HDTC-2US`, firmware `hdhomeruntc_atsc`), plus the app's mock tuner. **DVB tuners (European DVB-T/T2, DVB-C) were never tested.** Open questions for them: whether SiliconDust's cloud guide serves them (it is thought to cover the US and Canada only), what `/discover.json` reports for `FirmwareName`/`ModelNumber`, and whether `/auto/v<channel>` and the transcode profiles behave the same. The over-the-air scanner is ATSC-only (docs/OTAGuide.md "Known gaps").

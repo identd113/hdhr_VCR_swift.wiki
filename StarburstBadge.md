@@ -1,15 +1,13 @@
-> Mirrored from [`docs/StarburstBadge.md`](https://github.com/identd113/hdhr_VCR_swift/blob/main/docs/StarburstBadge.md) in the main repo — that file is the source of truth; this page is regenerated from it, do not edit here directly.
-
 # StarburstBadge.swift — Animated Bonus Time Badge
 
 ## Visual Appearance
 
 ### At rest
-A solid **orange** 12-point starburst polygon, `size` × `size` (default 100pt, 48pt in EditShowView, 65pt in AddShowView details — sized down from 150pt/115pt so the badge no longer overlaps the form's field rows). The starburst has alternating outer and inner radii (`outerR` and `0.55 × outerR`), making it look like a sale/badge shape.
+A solid **orange** 12-point starburst polygon, `size` × `size` (default 100pt, 60pt where it is used inline in `ShowFormSection` — it sits beside the Bonus Time toggle as part of the form's own content, scrolls with the form and never covers a control). The starburst has alternating outer and inner radii (`outerR` and `0.55 × outerR`), making it look like a sale/badge shape. The badge is a single accessibility element labelled "Bonus time, plus N minutes". With Reduce Motion on, the pop-in spin/overshoot and the 5-tap celebration are skipped (the badge just appears; `@Environment(\.accessibilityReduceMotion)` makes both keyframe animators ignore their values).
 
 Centered inside the starburst: `"+N min"` in white `.caption` bold. At 100pt size this text is ~12pt, clearly legible. At the default orange color (SwiftUI `Color.orange`) the badge reads as warm and energetic.
 
-No border, no shadow, no background behind the badge — it floats directly over whatever is behind it (form background, summary panel, etc.).
+No border, no shadow, no background behind the badge — it sits directly on the form background.
 
 ### Pop-in animation (on appear)
 The badge slams in over ~0.4 seconds:
@@ -27,13 +25,11 @@ When Bonus Time is toggled off (badge removed from the hierarchy): `.scale(scale
 
 ## Intent
 
-`StarburstBadge` is an orange 12-point starburst that indicates Bonus Time is enabled on a show. It displays `"+N min"` where N is `state.config.Sports_padding_minutes`. Sports shows have Bonus Time enabled by default; any show type can use it. It appears in exactly two places (both `WKWebView`-based guide browsing — `FloatingGuideView` and `AddShowView` step 2 — have no SwiftUI overlay of their own to host it):
-- In `AddShowView` step 3 (Details), overlaid at the **bottom-right** corner of the form (65pt)
-- In `EditShowView`, overlaid at the **top-right** corner of the form (48pt — the Title field sits closer to the top edge here than in AddShowView's taller layout, so it needed a smaller size than AddShowView's to fully clear it)
+`StarburstBadge` is an orange 12-point starburst that indicates Bonus Time is enabled on a show. It displays `"+N min"` where N is `state.config.Sports_padding_minutes`. Sports shows have Bonus Time enabled by default; any show type can use it. It appears in one place: inline in `ShowFormSection`'s Bonus Time row (60pt, `show-form-bonus-badge`), next to the toggle, in both the Add Show details sheet and Edit Show. It used to be a corner `.overlay` on each host form; that floated over scrolled content and could cover controls.
 
 It has a pop-in animation on appear and a 5-tap celebration spin easter egg.
 
-Both are `.overlay`s pinned to a form corner with no reserved space of their own — earlier, larger sizes (150pt/115pt) sat on top of the Title/Type/Bonus Time/Folder rows underneath. The current sizes were chosen to stay in the corner without covering any field content.
+The badge is ordinary row content (no overlay), so it takes layout space and cannot cover a field.
 
 ---
 
@@ -140,9 +136,9 @@ After every 5th tap, `celebCount` increments, re-triggering `keyframeAnimator`. 
 
 ---
 
-## Web Guide Counterpart (`WebServer.swift`)
+## Web Guide Counterpart (`Resources/guide.css` / `guide.js` / `guide-shell.html`)
 
-The web guide (served on `localhost:1980`, shared by external browsers and in-app `WKWebView` windows) has its own CSS/JS re-implementation of this badge — not the SwiftUI `StarburstBadge` type, since the guide is plain HTML/JS. Two style classes in `WebServer.swift`:
+The web guide (served on `localhost:1980`, shared by external browsers and in-app `WKWebView` windows) has its own CSS/JS re-implementation of this badge — not the SwiftUI `StarburstBadge` type, since the guide is plain HTML/JS. Guide CSS/JS/HTML live as real files, not Swift string literals (see `CLAUDE.md`), stitched together by `WebServer.buildHTML()`. Two style classes in `Resources/guide.css`:
 - `.sb-web` — small 28px inline badge (12-point starburst via `clip-path`, orange `#e86e00` fill)
 - `.sb-web-lg` — 56px × 56px, `position:absolute; top:6px; right:44px`, `pointer-events:none`, `font-size:.42rem` — the large corner-badge variant, analogous to the native `StarburstBadge`'s corner overlay
 
@@ -151,7 +147,7 @@ The web guide (served on `localhost:1980`, shared by external browsers and in-ap
 - `#rm-bonus-star` — Record modal (`.mac-sheet`)
 - `#em-bonus-star` — Edit modal (`.mac-sheet`)
 
-All three are toggled via JS (`toggleBonusStar()`, `toggleRmBonusStar()`, and the summary-panel renderer), setting `textContent` to `"+Nm"` and `display:inline-flex`/`none`. Like the native badge, sizing was reduced (from 110px) so it stays inside the corner without covering the panel/modal header or field text underneath. `right` is 44px rather than a smaller corner-hugging value specifically because `#sum-c`'s own `✕` close button (`closeSummary()`) is a flex item flush against that same top-right corner — an 8px right offset put the badge directly on top of it. 44px clears the close button in all three contexts (the two modals have no equivalent top-right control, so the extra left shift just leaves more empty margin there).
+All three are toggled via JS in `Resources/guide.js` (`toggleBonusStar()`, `toggleRmBonusStar()`, and the summary-panel renderer), setting `textContent` to `"+Nm"` and `display:inline-flex`/`none`. Like the native badge, sizing was reduced (from 110px) so it stays inside the corner without covering the panel/modal header or field text underneath. `right` is 44px rather than a smaller corner-hugging value specifically because `#sum-c`'s own `✕` close button (`closeSummary()`) is a flex item flush against that same top-right corner — an 8px right offset put the badge directly on top of it. 44px clears the close button in all three contexts (the two modals have no equivalent top-right control, so the extra left shift just leaves more empty margin there).
 
 ---
 

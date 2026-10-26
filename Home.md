@@ -1,4 +1,4 @@
-> This wiki mirrors [`docs/`](https://github.com/identd113/hdhr_VCR_swift/tree/main/docs) in the main repo (except the three historical docs, kept there but not mirrored here). Edit the source files, not these pages.
+
 
 # hdhr_VCR Swift — Documentation Index
 
@@ -9,8 +9,7 @@ Doc per view/system: intent, architecture, key behaviors. Source of truth for vi
 | File | Source | Purpose |
 |---|---|---|
 | [MenuContent.md](MenuContent.md) | `Views/MenuContent.swift` | Menu bar dropdown — recording, scheduling, add show |
-| [AddShowView.md](AddShowView.md) | `Views/AddShowView.swift` | 3-step wizard: Device → Web Guide → Details |
-| [FloatingGuideView.md](FloatingGuideView.md) | `Views/FloatingGuideView.swift` | Browse-only guide window (WKWebView), FloatingWindowLevelSetter |
+| [AddShowView.md](AddShowView.md) | `Views/AddShowView.swift` | 2-step wizard: Web Guide → Details (the native device-selection step was removed — the tuner is chosen inside the web guide) |
 | [EditShowView.md](EditShowView.md) | `Views/EditShowView.swift` | Form for editing an existing scheduled show |
 | [SettingsView.md](SettingsView.md) | `Views/SettingsView.swift` | App settings — draft/save pattern, all config knobs |
 | [StarburstBadge.md](StarburstBadge.md) | `Views/StarburstBadge.swift` | Animated starburst badge for Bonus Time |
@@ -18,7 +17,8 @@ Doc per view/system: intent, architecture, key behaviors. Source of truth for vi
 | [VLCPlayerView.md](VLCPlayerView.md) | `Views/VLCPlayerView.swift` | VLC-backed player UI |
 | [VLCBridge.md](VLCBridge.md) | `VLCBridge.swift` | VLCKit wrapper — playback engine behind VLCPlayerView |
 | [ShowFormSection.md](ShowFormSection.md) | `Views/ShowFormSection.swift` | Shared form fields used by Add/Edit show views |
-| PlayerView.md | — | Historical — not mirrored to the wiki; see `docs/PlayerView.md` in the main repo |
+| [DonationNagView.md](DonationNagView.md) | `Views/DonationNagView.swift` | Honor-system donation nag window |
+| [PlayerView.md](PlayerView.md) | — | Historical — pre-VLC AVKit player, superseded |
 
 ## Systems
 
@@ -32,13 +32,16 @@ Doc per view/system: intent, architecture, key behaviors. Source of truth for vi
 | [WebServer.md](WebServer.md) | `WebServer.swift` | LAN web server — guide HTML, JSON API, SSE push |
 | [ChannelSignalStore.md](ChannelSignalStore.md) | `ChannelSignalStore.swift` | Per-channel SNQ signal history + stats |
 | [HDHRFindings.md](HDHRFindings.md) | — | Live-tested HDHomeRun device/API behavior notes |
+| [LiveUITests.md](LiveUITests.md) | `Tests/…/Views/WindowNavigationTests.swift`, `PiPTunerChurnTests.swift` | Opt-in live UI tests (Accessibility-driven): the PiP workout and the PiP/FEED/window tuner-state churn soak — prerequisites, macOS 27 gotchas, what they've caught |
 
 ## Other
 
 | File | Purpose |
 |---|---|
 | [Distribution.md](Distribution.md) | Shipping outside the App Store — notarization, updates, monetization |
-| WebServerPerfFindings.md | Historical — not mirrored to the wiki; see `docs/WebServerPerfFindings.md` in the main repo |
-| WKWebView_guide_analysis.md | Historical — not mirrored to the wiki; see `docs/WKWebView_guide_analysis.md` in the main repo |
+| [WebServerPerfFindings.md](WebServerPerfFindings.md) | Historical — point-in-time investigation into slow guide page loads; current caching behavior is in `WebServer.md` |
+| [WKWebView_guide_analysis.md](WKWebView_guide_analysis.md) | Historical — pre-implementation feasibility analysis, superseded the next day by the actual rewrite; current architecture is `AddShowView`'s guide step (`Views/AddShowView.swift`) |
+| [MAS_COMPLIANCE.md](MAS_COMPLIANCE.md) | Mac App Store sandboxing compliance status — a distribution-path decision doc, not a code reference |
+| [CODE_REVIEW_2026-08-02.md](CODE_REVIEW_2026-08-02.md) | Unactioned simplification/efficiency triage snapshot across all `Sources/` files — proposals for the user to review, not yet applied |
 
-Root-level reference: [`CLAUDE.md`](https://github.com/identd113/hdhr_VCR_swift/blob/main/CLAUDE.md) — architecture overview, invariants, build/deploy.
+Root-level reference: [`CLAUDE.md`](../CLAUDE.md) — architecture overview, invariant rules, build/deploy. Full text: [`Invariants.md`](Invariants.md), [`Tools.md`](Tools.md), [`Logging.md`](Logging.md).

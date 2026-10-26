@@ -1,31 +1,29 @@
-> Mirrored from [`docs/EditShowView.md`](https://github.com/identd113/hdhr_VCR_swift/blob/main/docs/EditShowView.md) in the main repo — that file is the source of truth; this page is regenerated from it, do not edit here directly.
-
 # EditShowView.swift — Edit Existing Show
 
 ## Visual Appearance
 
 ### Overall window
-Fixed **480×520**. Standard macOS window chrome. Title: `"Edit Show"`. While loading (`show == nil`): centered `ProgressView("Loading…")` fills the window.
+Resizable: min **420×380**, ideal **480×520** (content frame min/ideal/max-infinity under `windowResizability(.contentSize)`; the form `ScrollView` absorbs extra/missing space; the chosen size is remembered via `setFrameAutosaveName("EditShowWindow")` through `WindowAction`). Standard macOS window chrome. Title: `"Edit Show"`. While loading (`show == nil`): centered `ProgressView("Loading…")` fills the window. If `loadShow()` finds no show for `editingShowId` (deleted since the window was targeted), it shows "This show no longer exists." with a **Close** button instead (`showMissing`); the next successful `loadShow()` clears it.
 
 ### Form area (ScrollView, fills window above nav bar)
 White/system background. `VStack` with 16pt spacing, 16pt padding on all sides:
 
 - **`"Edit Show"`** title in `.title2`
-- **`ShowFormSection`** — shared form fields (title field, signal row, type picker, transcode picker, Bonus Time toggle, days toggles, duplicate-episodes toggle, folder row) — see `ShowFormSection.md`. The signal row shows bars + a weak-signal warning for the show's channel when `Signal_quality_enabled`. The duplicate-episodes row (only when Series subfolders + Skip already-recorded episodes are on, and the show is a series) shows an orange "already on disk — will be skipped" warning plus a "Record even if already on disk" override toggle (`show_ignore_duplicate_once`).
-- **`LabeledContent("Channel")`** — `TextField` with placeholder `"e.g. 5.4"`, 80pt wide. Tooltip: guide channel number format and redirect use.
-- **`LabeledContent("Length (min)")`** — numeric `TextField`, 60pt wide, placeholder `"60"`. Tooltip: set from guide end time; Bonus Time adds extra minutes past guide end.
-- **Failures row** (only when `show_fail_count > 0`): `LabeledContent("Failures")` — orange text `"3 — Output file missing"` + blue `"Reset"` button
+- **`ShowFormSection`** — shared form fields (title field, signal row, type picker, scope picker, transcode picker, Bonus Time toggle, days toggles, New Only toggle, duplicate-episodes toggle, folder row) — see `ShowFormSection.md`. The signal row shows bars + a weak-signal warning for the show's channel when `Signal_quality_enabled`. The type picker collapses `.seriesChannel`/`.seriesAll` into one "SeriesID" segment; picking it reveals a Scope row (Channel/All) right below — see `ShowFormSection.md`'s "Type/Scope split". New Only (shown for every `Type` except `.single`) is a "Skip reruns" toggle (`show_new_only`) — skips a rerun airing at record time and advances to the next scheduled one. The duplicate-episodes row (only when Series subfolders + Skip already-recorded episodes are on, and the show is a series) shows an orange "already on disk — will be skipped" warning plus a "Record even if already on disk" override toggle (`show_ignore_duplicate_once`).
+- **`LabeledContent("Channel")`** — `TextField` with placeholder `"e.g. 5.4"`, 80pt wide. Tooltip: guide channel number format and redirect use. **Hidden when the scope is All** (`seriesType == .seriesAll`) — that scope floats across every channel the tuner receives, so a fixed channel number would misleadingly imply a lock `resolveSeriesAir`/`scheduleNextAir` don't actually honor. Not part of `ShowFormSection` (it's `EditShowView`'s own field, below it), so this hide check lives in `EditShowView` directly.
+- **`LabeledContent("Length (min)")`** — numeric `TextField` (`.number.grouping(.never)`, so 1440 never shows as "1,440"), 60pt wide, placeholder `"60"`. Tooltip: set from guide end time; Bonus Time adds extra minutes past guide end.
+- **Failures row** (only when `show_fail_count > 0`): `LabeledContent("Failures")` — orange text `"3 — Output file missing"` + blue `"Reset"` button (tooltip: "Clears failures and re-enables the show")
 - **SeriesID row**: `LabeledContent("SeriesID")` — secondary-color text, `"none"` if empty. Tooltip: HDHomeRun series identifier used for smart cross-channel matching.
 - **Stream URL row**: `LabeledContent("Stream URL")` — secondary-color caption, 1-line truncated; `"not set"` if empty. Tooltip: tuner stream URL, set automatically from the guide.
 
-**Bonus Time badge**: when `show_bonus_time == true` AND `Sports_padding_enabled`, an orange 48pt `StarburstBadge` floats at the **top-right** corner of the form via `.overlay(alignment: .topTrailing)`, 16pt from the trailing edge / 10pt from the top. Sized down from an earlier 150pt, which overlapped the Title field — see `StarburstBadge.md`. It animates in on appear and out with a shrink-to-zero + fade on dismiss.
+**Bonus Time badge**: shown inline beside the Bonus Time toggle by `ShowFormSection` (60pt `StarburstBadge`, scrolls with the form, never overlays controls) — see `docs/StarburstBadge.md`. The old top-right `.overlay` was removed.
 
 ### Nav bar (bottom, ~52pt tall)
 `HStack` with 16pt padding. `Divider` above.
-- **Left**: `"Delete"` button in destructive red — triggers `confirmAndDeleteShow` (async poster fetch + NSAlert)
-- **Right**: `"Save"` button in `.borderedProminent` (accent color / blue)
+- **Left**: `"Delete"` button in destructive red — triggers `confirmAndDeleteShow` (async poster fetch + a `Dialogs` sheet)
+- **Right**: `"Save"` button in `.borderedProminent` (accent color / blue), the window's default action (Return, `.keyboardShortcut(.defaultAction)`)
 
-Both buttons are always visible and enabled (Delete enabled any time a show is loaded; Save enabled always). Escape triggers a dirty-check alert with Save / Discard / Cancel options.
+Both buttons are always visible; Delete is enabled any time a show is loaded, but Save is gated by `canSave` — non-empty title, `show_length` within 1…1440 minutes (the same bound the web guide's edit path enforces — 0 or negative used to save and record for no time), and (when the assigned device's lineup is known, and the show isn't `.seriesAll`, whose Channel field is hidden) the channel number must exist on that lineup; when the lineup isn't currently known (tuner offline/undetected), only the non-empty check applies. When Save is disabled, a one-line red caption (`FormErrorCaption`) under the offending field says why: "Title is required." (Title), "Channel X isn't in this tuner's lineup." / "Channel is required." (Channel), "Length must be 1-1440 minutes." (Length), "Pick at least one day." (Days, DateTime only). A DateTime show with no day selected also fails `canSave`. Escape triggers a dirty-check alert; the button set depends on `canSave` — Save / Discard / Cancel when the current edits pass `canSave`, but only Discard Changes / Cancel (no Save option) when they don't.
 
 ## Intent
 
@@ -41,15 +39,18 @@ The show to edit is identified by `state.editingShowId` (set by `MenuContent` be
 ScrollView {
   VStack {
     Title (editable TextField)
-    Signal (bars + weak-signal warning — only when Signal_quality_enabled and channel has data)
-    Type (segmented Picker: Single / DateTime / SeriesID(Channel) / SeriesID(All))
-    Transcode (Picker: None / Heavy / Mobile / Internet 720)
-    Bonus Time (toggle — only when Sports_padding_enabled)
+    Signal (bars + weak-signal CaveatBanner — only when Signal_quality_enabled and channel has data)
+    Type (segmented Picker: Single / DateTime / SeriesID — SeriesID collapses .seriesChannel/.seriesAll)
+    Scope (2-segment Picker: Channel / All — only when Type is SeriesID)
+    Transcode (Picker: None / Heavy / Mobile / Internet 720 — CaveatBanner below when the
+              device doesn't support transcoding and the profile isn't None)
+    Bonus Time (toggle)
     Day / Days (toggle buttons — only for Single and DateTime)
-    Duplicate Episodes (override toggle + warning — only when Series subfolders + Skip
+    New Only (Skip reruns toggle — every Type except Single)
+    Duplicate Episodes (override toggle + CaveatBanner — only when Series subfolders + Skip
                          already-recorded episodes are on, and the show is a series)
     Folder (display last path component + Change… button)
-    Channel (editable TextField, width 80)
+    Channel (editable TextField, width 80 — hidden when Scope is All)
     Length in minutes (TextField + .number format)
     Failures (orange text + Reset button — only shown when show_fail_count > 0)
     SeriesID (read-only Text, "none" if empty)
@@ -57,7 +58,7 @@ ScrollView {
   }
 }
 navBar: [Delete] ... [Save]
-Escape key: `.onExitCommand` on root Group — shows dirty-check `NSAlert` (Save / Discard / Cancel) when unsaved changes exist; dismisses immediately if clean
+Escape key: `.onExitCommand` on root Group — shows a dirty-check sheet (`Dialogs`, async) when unsaved changes exist (Save / Discard / Cancel if `canSave`, else Discard Changes / Cancel); dismisses immediately if clean
 ```
 
 ---
@@ -66,7 +67,7 @@ Escape key: `.onExitCommand` on root Group — shows dirty-check `NSAlert` (Save
 
 ### `loadShow()`
 
-Called from `.onAppear` and, conditionally, from `.onChange(of: state.editingShowId)`. The Edit window is a single-instance `Window` (not `WindowGroup`), so the view persists between opens — when it's re-focused for a different show, `onAppear` does not fire again, and the `onChange` handler is what would reload it. That handler no longer calls `loadShow()` unconditionally: if the currently-loaded show has unsaved edits (`isDirty`, comparing `show` against the `originalShow` snapshot), it shows the same Save/Discard/Cancel `NSAlert` `onExitCommand` uses before proceeding — Save calls `saveWithoutDismiss()` then `loadShow()`, Discard calls `loadShow()` directly, and Cancel reverts `state.editingShowId` back to the show currently loaded (via the `onChange` closure's captured `oldValue`) without ever calling `loadShow()`, so the in-progress edits are never silently discarded. `loadShow()` reads `state.editingShowId`, finds the matching show in `state.shows`, and seeds the view's `@State` vars:
+Called from `.onAppear` and, conditionally, from `.onChange(of: state.editingShowId)`. The Edit window is a single-instance `Window` (not `WindowGroup`), so the view persists between opens — when it's re-focused for a different show, `onAppear` does not fire again, and the `onChange` handler is what would reload it. That handler no longer calls `loadShow()` unconditionally: if the currently-loaded show has unsaved edits (`isDirty`, comparing `show` against the `originalShow` snapshot), it shows the same `canSave`-gated `NSAlert` `onExitCommand` uses before proceeding — Save calls `saveWithoutDismiss()` then `loadShow()`, Discard calls `loadShow()` directly, and Cancel reverts `state.editingShowId` back to the show currently loaded (via the `onChange` closure's captured `oldValue`) without ever calling `loadShow()`, so the in-progress edits are never silently discarded. `loadShow()` reads `state.editingShowId`, finds the matching show in `state.shows`, and seeds the view's `@State` vars:
 - `show` — the full `Show` copy (edits happen on this local copy, not on `state` directly)
 - `seriesType` — derived from `show.state`
 - `airDays` — `Set(show.show_air_date)`
@@ -94,13 +95,19 @@ For `.single` type, the day toggle buttons are mutually exclusive: selecting one
 
 When `show.show_fail_count > 0`, a "Failures: N — reason" row appears in orange with a Reset button. Reset sets `show_fail_count = 0`, `show_fail_reason = ""`, and `show_active = true` on the local `show` copy (saved only when the user taps Save).
 
+### Validation — `canSave`
+
+Computed from four optional error strings (`titleError`, `lengthError`, `channelError`, `daysError` — each also shown as the red caption under its field); `canSave` is true when a show is loaded and all four are nil. Mirrors `AddShowView`'s `canAdvance` non-empty-title gate, plus a length bound and a channel-in-lineup check: `!show_title.isEmpty`, `(1...1440).contains(show_length)`, then — skipped entirely for `.seriesAll`, whose Channel field is hidden (that scope floats across every channel the tuner receives, so gating Save on it would dead-lock: no visible field, disabled button) — `!show_channel.isEmpty`, and if the assigned device's lineup is currently known and non-empty, `show_channel` must match a `GuideNumber` in it. Before this existed, Save had no validation at all — a cleared title or a free-text channel number that doesn't exist on the assigned device could be saved as a show that would never record correctly. When the lineup isn't currently known (e.g. the tuner is offline/undetected — see the web guide's "tuner not detected" handling), lineup membership can't be checked, so only the non-empty check applies, rather than blocking every edit to a show on a temporarily offline tuner. `canSave` gates the Save button's `.disabled` state and is threaded into every dirty-check alert (`onExitCommand`, `onChange(of: state.editingShowId)`, `WindowCloseInterceptor`) to decide whether those alerts offer a Save option at all.
+
 ### Save — `save()`
+
+**Only form edits are applied, onto the live show (2026-10-01).** `saveWithoutDismiss` builds the edited `s`, then `live.applyingEdits(from: originalShow, to: s)` (`Models.swift`) copies onto the current `state.shows` entry only the fields that differ between the snapshot the form loaded and the edited copy (diffed via `Show`'s Codable form, so new fields are covered automatically). The form's own copy can be hours old — this single-instance window doesn't reload on reopening the same show — and saving it whole reset runtime fields (`show_recording`, `show_end` incl. Bonus Time, `show_recording_path`, `discord_start_msg_id`, `notify_*`) on a show that had started recording since. `WindowCloseInterceptor`'s `onBecomeKey` also reloads the show whenever the window comes forward with no unsaved edits.
 
 Applies `airDays` and series type flags to the local `show`, applies `recordFolder` to `show_dir`, and sets `show_temp_dir` to `Show.localFallbackDir` (**not** a copy of `recordFolder`) so `posixRecordDir` has a genuinely distinct local fallback to redirect to if `recordFolder`'s volume goes offline — a prior version set both to the same folder here, which silently discarded whatever real fallback the show previously had (including one set correctly by the web guide's `addShowFromGuide`) on every single Edit Show save, whether or not the user touched the folder picker. `Show.init(from:)` self-heals any show already saved with this bug (non-empty `show_temp_dir` identical to a non-default `show_dir`) back to the local fallback on every config load, so no manual per-show fix is needed for shows saved before this was corrected. `show_air_date` is set via `weekdays.filter { airDays.contains($0) }`, not `Array(airDays)` — `airDays` is a `Set`, whose iteration order is hash-seed dependent, so a bare `Array()` conversion rewrote `show_air_date` in a different permutation on every save even when the user changed nothing. Then calls `state.updateShow(s)`, and — critically — resets **both** `show` and `originalShow` to the saved `s` (`saveWithoutDismiss()` previously only reset `originalShow`, so `isDirty` (`show != originalShow`) stayed permanently `true` after any save, popping a spurious "Unsaved Changes" prompt the next time a different show was opened for edit in this same reused window). `updateShow` replaces the matching show by ID, saves config, and for any active, non-paused, non-recording, non-single show fires `scheduleNextAir` immediately in an async Task — so type or channel changes take effect without waiting for the next idle loop tick. The window dismisses after save.
 
 ### Delete
 
-Calls `state.confirmAndDeleteShow(s) { dismiss() }` — same flow as menu-based deletion: fetches the show's poster image async, shows an `NSAlert` with the image and "Delete / Cancel" buttons, then stops any in-progress recording and removes the show on confirm. The window dismisses after deletion via the completion closure.
+Calls `state.confirmAndDeleteShow(s) { dismiss() }` — same flow as menu-based deletion: fetches the show's poster image async, shows an alert (a `Dialogs` sheet, awaited) with the image and "Delete / Cancel" buttons, then stops any in-progress recording and removes the show on confirm. The window dismisses after deletion via the completion closure.
 
 ### Folder Picker — `chooseFolder()`
 
@@ -112,7 +119,7 @@ Calls `state.confirmAndDeleteShow(s) { dismiss() }` — same flow as menu-based 
 
 `EditShowView` edits a local copy of `Show` and calls `state.updateShow(_:)` only on Save. This means:
 - Cancel always discards all edits (local copy is thrown away)
-- `WindowCloseInterceptor` intercepts window close when `isDirty` and shows a Save / Discard / Cancel alert — same pattern as `SettingsView`
+- `WindowCloseInterceptor` intercepts window close when `isDirty` and shows the same `canSave`-gated alert (Save / Discard / Cancel, or Discard Changes / Cancel) — same pattern as `SettingsView`, with `canSave` threaded through so an invalid title/channel can't be silently saved via the close path either
 - No undo — once Save is pressed, the old values are gone
 
 ---
