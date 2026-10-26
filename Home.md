@@ -1,3 +1,5 @@
+> This wiki mirrors [`docs/`](https://github.com/identd113/hdhr_VCR_swift/tree/main/docs) in the main repo (except the three historical docs, kept there but not mirrored here). Edit the source files, not these pages.
+
 
 
 # hdhr_VCR Swift — Documentation Index
